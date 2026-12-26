@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="ab0ec7215873">
+<html lang="en" data-v="88e92bcb5f5d">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -248,13 +248,14 @@ function shelf(was, plays, now) {
     ...(was || {}), name, removed: true, temp: false, _mtime: now };
 }
 
+const SETTLE = 4e3;
 const OWN_ONES = Date.parse('2026-12-25T23:05:00Z');
 
 function handedOver(raw, now) {
   const s = raw.state, seen = Date.parse(s.lastWatched) || 0, changed = Date.parse(raw._mtime) || 0, film = raw.type === 'movie';
   const later = changed > seen + 1e4 && changed > OWN_ONES;
   const when = s.timeOffset > 1 || (film && s.flaggedWatched) ? 0 : !s.video_id ? seen : later ? changed : 0;
-  return now - when < 2 * 864e5 && (s.timeOffset === 1 || now - when > 1e4) ? when : 0;
+  return now - when < 2 * 864e5 && (s.timeOffset === 1 || now - when > SETTLE) ? when : 0;
 }
 
 function played(raw, had, v, when) {
@@ -272,7 +273,7 @@ function played(raw, had, v, when) {
   return midway ? { ...p, at: had.at, length: had.length } : p;
 }
 
-async function record(key, plays, { json, episodes }) {
+async function record(key, plays, { json, episodes, learn }) {
   const latest = new Map();
   for (const p of plays) if (!latest.has(p.id) || latest.get(p.id).when < p.when) latest.set(p.id, { ...p });
   if (!latest.size) return 0;
@@ -290,6 +291,7 @@ async function record(key, plays, { json, episodes }) {
   if (!changes.length) return 0;
   const put = await json(API + 'datastorePut', { authKey: key, collection: 'libraryItem', changes });
   if (put.error) throw new Error('library');
+  if (learn) learn(changes);
   return n;
 }
 
@@ -352,24 +354,29 @@ async function offers(key, it, json) {
 }
 
 async function freshLink(key, it, json, want) {
-  const same = !!want && want.video === (it.video || it.id);
-  let instead = null, patience = null;
-  for (const a of await offers(key, it, json)) {
-    const list = await (patience ? Promise.race([a, patience]) : a);
-    const found = same && list.find(s => sameFile(fileName(s), want.name));
-    if (found) return { url: found.url, name: fileName(found), exact: true };
-    const good = list.filter(playable);
-    if (!instead && good.length) {
-      const s = nearest(good, want && want.name);
-      instead = { url: s.url, name: fileName(s), exact: false };
-      patience = new Promise(r => setTimeout(r, 6e3, []));
-    }
-    if (instead && !same) break;
-  }
-  return instead;
+  const same = !!want && want.video === (it.video || it.id), asked = await offers(key, it, json), lists = [];
+  return new Promise(done => {
+    const instead = () => {
+      const i = lists.findIndex(l => l && l.some(playable));
+      if (i < 0) return null;
+      const s = nearest(lists[i].filter(playable), want && want.name);
+      return { url: s.url, name: fileName(s), exact: false };
+    };
+    let left = asked.length, timer = 0;
+    if (!left) done(null);
+    asked.forEach((a, i) => a.then(list => {
+      lists[i] = list;
+      left--;
+      const found = same && list.find(s => sameFile(fileName(s), want.name));
+      if (found) return done({ url: found.url, name: fileName(found), exact: true });
+      const first = Array.from(lists, l => !l || l.some(playable)).indexOf(true);
+      if (!left || (!same && first >= 0 && lists[first])) return done(instead());
+      if (!timer && list.some(playable)) timer = setTimeout(() => done(instead()), 3e3);
+    }));
+  });
 }
 const API = 'https://api.strem.io/api/', LINK = 'https://link.stremio.com/api/v2/';
-const DONE = 0.92, MAX = 30, REFRESH_MS = 60e3, PULSE_MS = 10e3;
+const DONE = 0.92, MAX = 30, ALL_MS = 5 * 60e3;
 const $ = id => document.getElementById(id);
 const store = {
   get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
@@ -378,8 +385,8 @@ const store = {
 let items = [], raws = new Map(), chosen = null, first = '', layer = 0, artNow = '', loading = false, checkedAt = 0, known = -1;
 
 
-async function json(url, body) {
-  const signal = AbortSignal.timeout(20e3);
+async function json(url, body, patience = 20e3) {
+  const signal = AbortSignal.timeout(patience);
   const r = await fetch(url, body ? { signal, method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { signal });
   if (!r.ok) throw new Error('HTTP ' + r.status);
   return r.json();
@@ -452,60 +459,94 @@ async function suppose(all) {
   return (await flush()) > 0;
 }
 
-async function refresh() {
+let marks = new Map(), allAt = 0;
+const learn = changes => { for (const r of changes) raws.set(r._id, r); };
+
+async function look(key, all) {
+  const ask = (what, more, patience) => json(API + what, { authKey: key, collection: 'libraryItem', ...more }, patience).then(got => {
+    if (got.error) throw Object.assign(new Error(got.error.message), { out: got.error.code === 1 });
+    return got.result || [];
+  });
+  if (!all && raws.size && Date.now() - allAt < ALL_MS) {
+    const list = await ask('datastoreMeta', {}, 6e3), now = new Map(list);
+    const ids = list.map(x => x[0]).filter(id => marks.has(id) ? marks.get(id) !== now.get(id)
+      : !raws.has(id) || now.get(id) > (Date.parse(raws.get(id)._mtime) || 0) + 1);
+    const lost = [...raws.keys()].filter(id => marks.has(id) && !now.has(id));
+    if (ids.length <= 40) {
+      if (ids.length) {
+        learn(await ask('datastoreGet', { ids, all: false }));
+        note(`news: ${ids.length}, ${((Date.now() - Math.max(...ids.map(id => now.get(id)))) / 1000).toFixed(1)} s after it was written`);
+      }
+      for (const id of lost) raws.delete(id);
+      marks = now;
+      return ids.length + lost.length > 0;
+    }
+  }
+  const got = await ask('datastoreGet', { ids: [], all: true });
+  raws = new Map(got.map(r => [r._id, r]));
+  marks = new Map();
+  allAt = Date.now();
+  return true;
+}
+
+let round = 0;
+async function arrange() {
+  const mine = ++round, all = [...raws.values()], files = shelved(raws.get(SHELF));
+  const list = all.filter(r => r && r.state && r.type !== 'other' && (!r.removed || r.temp) && r.state.timeOffset > 0)
+    .map(r => ({ ...read(r), lastFile: files[r._id] })).sort((a, b) => b.when - a.when).slice(0, MAX);
+  if (known !== Object.keys(files).length) note(`files known: ${known = Object.keys(files).length}`);
+  const twice = (it, i, a) => a.findIndex(x => x.type === it.type && plain(x.name) === plain(it.name)) !== i;
+  const put = keep => {
+    if (mine !== round) return;
+    items = list.filter((it, i) => !twice(it, i, list) && keep[i]);
+    store.set('items', items);
+    show();
+    ahead();
+  };
+  const whole = list.map(complete), late = wait(120).then(() => null);
+  const quick = await Promise.all(whole.map(w => Promise.race([w, late])));
+  put(quick.map((k, i) => k === null ? part(list[i]) < DONE : k));
+  if (quick.includes(null)) Promise.all(whole).then(put);
+}
+
+async function refresh(all = true) {
   const key = store.get('key');
   if (!key || loading) return;
   loading = true;
   try {
     await flush();
-    const ask = () => json(API + 'datastoreGet', { authKey: key, collection: 'libraryItem', ids: [], all: true });
-    let got = await ask();
+    let news = await look(key, all);
     if (store.get('key') !== key) return;
-    if (got.error) {
-      if (got.error.code === 1) return signOut();
-      throw new Error(got.error.message);
-    }
-    if (await suppose(got.result)) got = await ask();
-    const files = shelved((got.result || []).find(r => r && r._id === SHELF));
-    const list = (got.result || []).filter(r => r && r.state && r.type !== 'other' && (!r.removed || r.temp) && r.state.timeOffset > 0)
-      .map(r => ({ ...read(r), lastFile: files[r._id] })).sort((a, b) => b.when - a.when).slice(0, MAX);
-    raws = new Map(got.result.map(r => [r._id, r]));
-    const keep = await Promise.all(list.map(complete));
+    if (await suppose([...raws.values()])) news = true;
     if (store.get('key') !== key) return;
-    const twice = (it, i, a) => a.findIndex(x => x.type === it.type && plain(x.name) === plain(it.name)) !== i;
-    items = list.filter((it, i) => !twice(it, i, list) && keep[i]);
-    store.set('items', items);
+    if (news || all) await arrange();
+    if (news) busyAt = Date.now();
     checkedAt = Date.now();
-    if (known !== Object.keys(files).length) note(`files known: ${known = Object.keys(files).length}`);
-    $('status').textContent = '';
-    show();
-  } catch {
+    failed = false;
+    if (/^No connection/.test($('status').textContent)) $('status').textContent = '';
+  } catch (e) {
+    if (e.out && store.get('key') === key) return signOut();
+    failed = true;
     $('status').textContent = items.length ? 'No connection. This is from last time.' : 'No connection. Trying again.';
     if (!items.length) { $('home').hidden = false; $('info').hidden = true; }
   } finally { loading = false; }
 }
 
-let mark = '', busyUntil = 0;
+let busyAt = Date.now(), failed = false;
 async function pulse() {
-  const key = store.get('key');
-  if (document.hidden || !key || loading) return;
-  if (Date.now() - checkedAt > REFRESH_MS || Date.now() < busyUntil || (store.get('out') || []).length) return refresh();
-  try {
-    const got = await json(API + 'datastoreMeta', { authKey: key, collection: 'libraryItem' });
-    const now = got.result.map(String).sort().join();
-    if (now === mark) return;
-    if (mark) busyUntil = Date.now() + 30e3;
-    mark = now;
-  } catch { /* all of it, then */ }
-  return refresh();
+  if (!document.hidden) await refresh(false);
+  const idle = Date.now() - busyAt;
+  setTimeout(pulse, failed ? 4e3 : idle < 5 * 6e4 ? 1e3 : idle < 30 * 6e4 ? 2e3 : 5e3);
 }
+for (const e of ['pointerdown', 'keydown']) document.addEventListener(e, () => { busyAt = Date.now(); });
 
 async function newer() {
   if (native) return;
   try {
-    const r = await fetch(location.href, { cache: 'no-store', signal: AbortSignal.timeout(4000) });
+    const r = await fetch('./?' + Date.now(), { cache: 'no-store', signal: AbortSignal.timeout(8000) }), kept = r.clone();
     const v = ((await r.text()).match(/data-v="(\w+)"/) || [])[1];
     if (!v || v === document.documentElement.dataset.v || store.get('page') === v) return;
+    if (window.caches && await caches.has('watching')) await (await caches.open('watching')).put('./', kept);
     store.set('page', v);
     location.reload();
   } catch { /* away from home */ }
@@ -518,7 +559,8 @@ async function reload() {
   const from = checkedAt;
   for (let i = 0; loading && i < 100; i++) await wait(100);
   chosen = null;
-  await Promise.all([refresh(), wait(800)]);
+  addons = null;
+  await Promise.all([refresh(), wait(500)]);
   $('again').classList.remove('busy');
   if (checkedAt > from) {
     $('status').textContent = 'Up to date';
@@ -633,6 +675,28 @@ function inStremio(it) {
   return `stremio:///detail/${it.type}/${safe(it.id)}/${safe(it.video || it.id)}`;
 }
 
+let addons = null;
+function source(url, body) {
+  if (!url.endsWith('addonCollectionGet')) return json(url);
+  if (!addons || addons.key !== body.authKey || Date.now() - addons.t > 10 * 6e4) {
+    const mine = addons = { key: body.authKey, t: Date.now(), got: json(url, body) };
+    mine.got.catch(() => { if (addons === mine) addons = null; });
+  }
+  return addons.got;
+}
+
+let going = false;
+async function ahead() {
+  if (going || document.hidden || player() === 'Stremio') return;
+  going = true;
+  await wait(600);
+  for (const it of items.slice(0, 5)) {
+    const had = links.get(it.video), none = had && had.file === null && Date.now() - had.asked < 5 * 6e4;
+    if (!none && !document.hidden && store.get('key')) await link(it).done;
+  }
+  going = false;
+}
+
 function remember(id, file) {
   const all = Object.entries(store.get('files') || {}).filter(([k]) => k !== id).sort((a, b) => b[1].t - a[1].t).slice(0, 99);
   store.set('files', { [id]: file, ...Object.fromEntries(all) });
@@ -653,8 +717,8 @@ function link(it) {
   const had = links.get(it.video);
   if (current(it, had)) return had;
   const want = lastFile(it), same = !!want && want.video === it.video, from = Date.now();
-  const l = { t: from, want: wanted(it), file: same && want.url ? { url: want.url, name: want.name, exact: true } : undefined };
-  l.done = freshLink(store.get('key'), it, json, want).catch(() => null).then(f => {
+  const l = { t: from, asked: from, want: wanted(it), file: same && want.url ? { url: want.url, name: want.name, exact: true } : undefined };
+  l.done = freshLink(store.get('key'), it, source, want).catch(() => null).then(f => {
     if (!l.file || (f && f.exact && !l.picked)) l.file = f;
     l.gone = same && !!l.file && !l.file.exact;
     note(`file for ${it.name} ${code(it)}: ${!l.file ? 'none' : l.file.exact ? 'the last one' : want ? 'the nearest' : 'the first'}, ${Date.now() - from} ms`);
@@ -704,6 +768,7 @@ function start(it, file) {
   const last = opened(it, file);
   native.postMessage({ do: 'play', url: file.url, at: it.next ? 0 : it.at / 1000, id: it.id, type: it.type, video: it.video, name: it.name, poster: it.poster,
     season: it.season ?? null, episode: it.episode ?? null, lastFile: last });
+  tell([{ ...it, when: last.t, at: Math.max(it.at, 3e4), lastFile: last }]);
 }
 
 function opened(it, file) {
@@ -722,7 +787,7 @@ async function pickFile(it) {
   $('pick').hidden = false;
   const last = lastFile(it);
   let lists = [];
-  try { lists = await offers(store.get('key'), it, json); } catch { /* no connection */ }
+  try { lists = await offers(store.get('key'), it, source); } catch { /* no connection */ }
   for (const l of lists) for (const s of await l) {
     if (mine !== listing) return;
     const name = fileName(s), about = [size(s), (s.name || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' · ');
@@ -787,7 +852,9 @@ function gone() {
   const changes = raws.size ? [merged(raws.get(p.id), p, now), shelf(raws.get(SHELF), [p], now)].filter(Boolean) : [];
   if (changes.length) fetch(API + 'datastorePut', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ authKey: store.get('key'), collection: 'libraryItem', changes }) }).catch(() => {});
-  setTimeout(refresh, 3000);
+  learn(changes);
+  arrange();
+  setTimeout(refresh, 3000, false);
 }
 
 function back() {
@@ -839,7 +906,7 @@ let sending = Promise.resolve();
 const flush = () => sending = sending.catch(() => {}).then(async () => {
   const key = store.get('key'), out = store.get('out') || [];
   if (!key || !out.length) return 0;
-  const n = await record(key, out, { json, episodes });
+  const n = await record(key, out, { json, episodes, learn });
   store.set('out', (store.get('out') || []).filter(p => !out.some(o => o.id === p.id && o.when === p.when)));
   note(`shared ${n} of ${out.length}: ` + out.map(p => p.name + ' ' + code(p)).join(', '));
   return n;
@@ -847,9 +914,14 @@ const flush = () => sending = sending.catch(() => {}).then(async () => {
 
 async function tell(plays) {
   keep(plays);
+  if (raws.size) {
+    const now = new Date().toISOString();
+    learn([...plays.map(p => merged(raws.get(p.id), p, now)), shelf(raws.get(SHELF), plays, now)].filter(Boolean));
+    arrange();
+  }
   try {
     await flush();
-    await refresh();
+    if (raws.size) await arrange(); else await refresh();
     return true;
   } catch {
     $('status').textContent = 'Could not save to Stremio. Trying again.';
@@ -880,7 +952,7 @@ let taking = false;
 window.fromIINA = async plays => {
   const key = store.get('key'), upTo = store.get('iina') || 0;
   if (key && !store.get('filed')) { store.set('filed', true); before(plays, upTo); }
-  const news = plays.filter(p => p.when > upTo && p.at >= 3e4 && p.length > 3e5);
+  const news = plays.filter(p => p.when > upTo && (p.started || p.at >= 3e4) && p.length > 3e5);
   if (!key || taking || !news.length) return;
   taking = true;
   try {
@@ -896,7 +968,8 @@ window.fromIINA = async plays => {
       const { url, file, ...told } = p, it = p.id ? told : names.get(file);
       if (!it) continue;
       const last = { video: it.video, name: (p.lastFile && p.lastFile.name) || file, t: p.when };
-      known.push({ ...it, at: p.at, length: p.length, when: p.when, lastFile: last });
+      const here = p.started && items.find(i => i.id === it.id && i.video === it.video && !i.next);
+      known.push({ ...it, at: here ? Math.max(here.at, p.at, 3e4) : Math.max(p.at, 3e4), length: p.length, when: p.when, lastFile: last });
       const had = (store.get('files') || {})[it.id];
       if (/^https:/.test(url || '') && !(had && had.t > p.when)) remember(it.id, { ...last, url });
     }
@@ -980,9 +1053,9 @@ function signOut() {
 }
 
 $('out').onclick = signOut;
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { chosen = null; refresh().then(newer); } });
-window.addEventListener('focus', () => { if (Date.now() - checkedAt > 5000) refresh(); });
-setInterval(pulse, PULSE_MS);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { busyAt = Date.now(); chosen = null; refresh(false).then(newer); } });
+window.addEventListener('focus', () => { busyAt = Date.now(); if (Date.now() - checkedAt > 1000) refresh(false); });
+setTimeout(pulse, 1e3);
 $('again').onclick = $('again2').onclick = reload;
 document.addEventListener('keydown', e => {
   const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
@@ -1001,7 +1074,7 @@ if (!native && location.protocol === 'https:' && navigator.serviceWorker) naviga
 if (store.get('key')) {
   items = store.get('items') || [];
   if (items.length) show();
-  refresh();
+  refresh().then(newer);
   back();
 } else signIn();
 
