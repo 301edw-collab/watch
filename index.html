@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="9c87d6f4d8fd">
+<html lang="en" data-v="ab0ec7215873">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -36,6 +36,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 #episode { font-size: 19px; line-height: 1.3; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #left { font-size: 15px; color: var(--dim); }
+#file { font-size: 13px; line-height: 20px; min-height: 20px; padding: 0; color: var(--dim); text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #do { display: flex; align-items: center; gap: 20px; margin-top: 10px; }
 #onward { min-height: 44px; font-size: 16px; font-weight: 500; }
 #go { min-width: 92px; justify-content: center; min-height: 44px; padding: 0 22px; border-radius: 22px; background: #fff; color: #0b0b0d;
@@ -66,6 +67,9 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 #pick { position: fixed; left: 0; right: 0; bottom: 0; z-index: 2; background: #17181c; padding: 24px max(24px, calc(50vw - 260px)) max(20px, env(safe-area-inset-bottom)); }
 #ask { font-size: 18px; line-height: 1.35; color: var(--dim); margin-bottom: 6px; }
 #apps a, #apps button { display: flex; padding: 0; text-align: left; align-items: center; min-height: 52px; font-size: 21px; font-weight: 500; }
+#apps .file { display: block; width: 100%; padding: 10px 0; font-size: 16px; line-height: 1.3; overflow-wrap: anywhere; }
+#apps .file small { display: block; margin-top: 2px; font-size: 13px; font-weight: 400; color: var(--dim); }
+#apps .file[aria-current] span { color: var(--amber); }
 #apps { max-height: 46vh; overflow-y: auto; }
 #shut { min-height: 48px; padding: 0; font-size: 17px; color: var(--dim); }
 
@@ -116,6 +120,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
     <h1 id="name"></h1>
     <div id="episode"></div>
     <div id="left"></div>
+    <button id="file" title="Choose a file"></button>
     <div id="do"><button id="go">Play</button><button id="onward">Next episode</button><button id="again" aria-label="Reload"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20.5 3v4.6h-4.6"/></svg></button></div>
   </section>
   <div id="row" role="listbox" aria-label="Continue watching"></div>
@@ -221,6 +226,28 @@ function merged(was, p, now) {
   };
 }
 
+const SHELF = 'watching:files';
+function shelved(entry) {
+  try { return JSON.parse(entry.name) || {}; } catch { return {}; }
+}
+
+function shelf(was, plays, now) {
+  const all = shelved(was);
+  let news = false;
+  for (const { id, lastFile: f } of plays) {
+    if (!f || !f.name || (all[id] && (all[id].t >= f.t || (all[id].video === f.video && sameFile(all[id].name, f.name))))) continue;
+    all[id] = { video: f.video, name: f.name, t: f.t };
+    news = true;
+  }
+  if (!news) return null;
+  const name = JSON.stringify(Object.fromEntries(Object.entries(all).sort((a, b) => b[1].t - a[1].t).slice(0, 80)));
+  return { _id: SHELF, type: 'other', poster: null, posterShape: 'poster', _ctime: now,
+    behaviorHints: { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false },
+    state: { lastWatched: now, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0, duration: 0,
+      video_id: null, watched: null, noNotif: true, season: 0, episode: 0 },
+    ...(was || {}), name, removed: true, temp: false, _mtime: now };
+}
+
 const OWN_ONES = Date.parse('2026-12-25T23:05:00Z');
 
 function handedOver(raw, now) {
@@ -249,18 +276,21 @@ async function record(key, plays, { json, episodes }) {
   const latest = new Map();
   for (const p of plays) if (!latest.has(p.id) || latest.get(p.id).when < p.when) latest.set(p.id, { ...p });
   if (!latest.size) return 0;
-  const got = await json(API + 'datastoreGet', { authKey: key, collection: 'libraryItem', ids: [...latest.keys()], all: false });
+  const got = await json(API + 'datastoreGet', { authKey: key, collection: 'libraryItem', ids: [...latest.keys(), SHELF], all: false });
   if (got.error || !Array.isArray(got.result)) throw new Error('library');
   const had = new Map(got.result.map(r => [r._id, r])), now = new Date().toISOString(), changes = [];
+  const files = shelf(had.get(SHELF), [...latest.values()], now);
   for (const p of latest.values()) {
     if (p.length && p.at >= p.length * DONE) await onward(p, episodes);
     const item = merged(had.get(p.id), p, now);
     if (item) changes.push(item);
   }
+  const n = changes.length;
+  if (files) changes.push(files);
   if (!changes.length) return 0;
   const put = await json(API + 'datastorePut', { authKey: key, collection: 'libraryItem', changes });
   if (put.error) throw new Error('library');
-  return changes.length;
+  return n;
 }
 
 async function onward(p, episodes) {
@@ -291,15 +321,52 @@ function gives(addon, type, id) {
 
 const playable = s => /^https:/.test(s.url || '') && !/\[[^\]]*download[^\]]*\]|\u23F3/i.test(s.name || '');
 
-async function freshLink(key, it, json) {
+function fileName(s) {
+  const named = s.behaviorHints && s.behaviorHints.filename;
+  if (named) return readable(named);
+  try { return readable(new URL(s.url).pathname); } catch { return ''; }
+}
+
+const bare = name => plain(readable(name || '').replace(EXTENSION, ''));
+const sameFile = (a, b) => !!bare(a) && bare(a) === bare(b);
+const words = name => new Set(readable(name || '').replace(EXTENSION, '').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+
+function likeness(a, b) {
+  const x = words(a), y = words(b), both = [...x].filter(w => y.has(w)).length;
+  return both ? both / (x.size + y.size - both) : 0;
+}
+
+function nearest(streams, name) {
+  let best = streams[0], most = 0.5;
+  if (name) for (const s of streams) { const l = likeness(fileName(s), name); if (l > most) { most = l; best = s; } }
+  return best;
+}
+
+async function offers(key, it, json) {
   const got = await json(API + 'addonCollectionGet', { type: 'AddonCollectionGet', authKey: key, update: true });
   const addons = ((got.result && got.result.addons) || []).filter(a => gives(a, it.type, it.video || it.id));
-  const asked = addons.map(a => Promise.race([
+  return addons.map(a => Promise.race([
     json(`${base(a)}/stream/${it.type}/${encodeURIComponent(it.video || it.id)}.json`),
     new Promise((_, no) => setTimeout(no, 20e3)),
-  ]).then(r => (r.streams || []).find(playable), () => null));
-  for (const a of asked) { const s = await a; if (s) return s.url; }
-  return null;
+  ]).then(r => (r.streams || []).filter(s => /^https:/.test(s.url || '')), () => []));
+}
+
+async function freshLink(key, it, json, want) {
+  const same = !!want && want.video === (it.video || it.id);
+  let instead = null, patience = null;
+  for (const a of await offers(key, it, json)) {
+    const list = await (patience ? Promise.race([a, patience]) : a);
+    const found = same && list.find(s => sameFile(fileName(s), want.name));
+    if (found) return { url: found.url, name: fileName(found), exact: true };
+    const good = list.filter(playable);
+    if (!instead && good.length) {
+      const s = nearest(good, want && want.name);
+      instead = { url: s.url, name: fileName(s), exact: false };
+      patience = new Promise(r => setTimeout(r, 6e3, []));
+    }
+    if (instead && !same) break;
+  }
+  return instead;
 }
 const API = 'https://api.strem.io/api/', LINK = 'https://link.stremio.com/api/v2/';
 const DONE = 0.92, MAX = 30, REFRESH_MS = 60e3, PULSE_MS = 10e3;
@@ -308,7 +375,7 @@ const store = {
   get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* full: only a cache */ } },
 };
-let items = [], raws = new Map(), chosen = null, first = '', layer = 0, artNow = '', loading = false, checkedAt = 0;
+let items = [], raws = new Map(), chosen = null, first = '', layer = 0, artNow = '', loading = false, checkedAt = 0, known = -1;
 
 
 async function json(url, body) {
@@ -399,8 +466,9 @@ async function refresh() {
       throw new Error(got.error.message);
     }
     if (await suppose(got.result)) got = await ask();
+    const files = shelved((got.result || []).find(r => r && r._id === SHELF));
     const list = (got.result || []).filter(r => r && r.state && r.type !== 'other' && (!r.removed || r.temp) && r.state.timeOffset > 0)
-      .map(read).sort((a, b) => b.when - a.when).slice(0, MAX);
+      .map(r => ({ ...read(r), lastFile: files[r._id] })).sort((a, b) => b.when - a.when).slice(0, MAX);
     raws = new Map(got.result.map(r => [r._id, r]));
     const keep = await Promise.all(list.map(complete));
     if (store.get('key') !== key) return;
@@ -408,6 +476,7 @@ async function refresh() {
     items = list.filter((it, i) => !twice(it, i, list) && keep[i]);
     store.set('items', items);
     checkedAt = Date.now();
+    if (known !== Object.keys(files).length) note(`files known: ${known = Object.keys(files).length}`);
     $('status').textContent = '';
     show();
   } catch {
@@ -545,14 +614,15 @@ function choose(id, glide) {
 
 
 const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hub;
-const APPS = {
+const phone = !native && navigator.maxTouchPoints > 1;
+const mac = !native && !phone && /^Mac/.test(navigator.platform);
+const APPS = mac ? { IINA: (u, at) => 'iina://open?url=' + u + (at > 3e4 ? '&mpv_start=' + Math.floor(at / 1000) : '') } : {
   VLC: u => 'vlc-x-callback://x-callback-url/stream?url=' + u,
   Infuse: u => 'infuse://x-callback-url/play?url=' + u,
   Outplayer: u => 'outplayer://x-callback-url/play?url=' + u,
   VidHub: u => 'open-vidhub://x-callback-url/open?url=' + u,
 };
-const phone = !native && navigator.maxTouchPoints > 1;
-const player = () => native ? 'IINA' : !phone ? 'Stremio' : APPS[store.get('app')] ? store.get('app') : 'VLC';
+const player = () => native || mac ? 'IINA' : !phone ? 'Stremio' : APPS[store.get('app')] ? store.get('app') : 'VLC';
 const links = new Map();
 
 const clock = ms => { const t = Math.floor(ms / 1000), h = Math.floor(t / 3600), two = n => String(n).padStart(2, '0');
@@ -563,25 +633,44 @@ function inStremio(it) {
   return `stremio:///detail/${it.type}/${safe(it.id)}/${safe(it.video || it.id)}`;
 }
 
+function remember(id, file) {
+  const all = Object.entries(store.get('files') || {}).filter(([k]) => k !== id).sort((a, b) => b[1].t - a[1].t).slice(0, 99);
+  store.set('files', { [id]: file, ...Object.fromEntries(all) });
+}
+
+function lastFile(it) {
+  const here = (store.get('files') || {})[it.id], there = it.lastFile;
+  if (!here || !there) return here || there || null;
+  if (here.video === there.video && sameFile(here.name, there.name)) return here;
+  const [a, b] = here.t >= there.t ? [here, there] : [there, here];
+  return a.video !== it.video && b.video === it.video ? b : a;
+}
+
+const wanted = it => { const w = lastFile(it); return w ? w.video + ' ' + w.name : ''; };
+const current = (it, l) => !!l && l.want === wanted(it) && (l.file === undefined || Date.now() - l.t < 10 * 6e4);
+
 function link(it) {
   const had = links.get(it.video);
-  if (had && Date.now() - had.t < 10 * 6e4) return had;
-  const l = { t: Date.now(), url: undefined };
-  const from = Date.now();
-  l.done = freshLink(store.get('key'), it, json).catch(() => null).then(url => {
-    l.url = url;
-    note(`link for ${it.name} ${code(it)}: ${url ? 'found' : 'none'}, ${Date.now() - from} ms`);
-    if (!url) l.t = 0;
+  if (current(it, had)) return had;
+  const want = lastFile(it), same = !!want && want.video === it.video, from = Date.now();
+  const l = { t: from, want: wanted(it), file: same && want.url ? { url: want.url, name: want.name, exact: true } : undefined };
+  l.done = freshLink(store.get('key'), it, json, want).catch(() => null).then(f => {
+    if (!l.file || (f && f.exact && !l.picked)) l.file = f;
+    l.gone = same && !!l.file && !l.file.exact;
+    note(`file for ${it.name} ${code(it)}: ${!l.file ? 'none' : l.file.exact ? 'the last one' : want ? 'the nearest' : 'the first'}, ${Date.now() - from} ms`);
+    if (!l.file) l.t = 0;
     const now = items.find(i => i.id === chosen);
-    if (now && now.video === it.video) label(now, l);
-    return url;
+    if (now && now.video === it.video && links.get(it.video) === l) label(now, l);
+    return l.file;
   });
   links.set(it.video, l);
   return l;
 }
 
 function label(it, l) {
-  $('go').textContent = !l ? 'Open in Stremio' : l.url === undefined ? 'Finding video' : l.url ? 'Play' : 'Open in Stremio';
+  $('go').textContent = !l ? 'Open in Stremio' : l.file === undefined ? 'Finding video' : l.file ? 'Play' : 'Open in Stremio';
+  $('file').hidden = !l;
+  $('file').textContent = !l || !l.file ? '' : (l.gone ? 'Last file is gone. Closest: ' : '') + (l.file.name || 'Choose a file');
 }
 
 let soon = 0;
@@ -589,71 +678,115 @@ function ready(it) {
   clearTimeout(soon);
   if (player() === 'Stremio') return label(it, null);
   const had = links.get(it.video);
-  if (had && (had.url === undefined || Date.now() - had.t < 10 * 6e4)) return label(it, had);
-  label(it, { url: undefined });
+  if (current(it, had)) return label(it, had);
+  const w = lastFile(it);
+  label(it, { file: w && w.url && w.video === it.video ? w : undefined });
   soon = setTimeout(() => link(it), 400);
 }
 
 async function play() {
   const it = items.find(i => i.id === chosen);
   if (!it) return;
-  const with_ = player();
-  let url = null;
-  if (with_ !== 'Stremio') {
+  let file = null;
+  if (player() !== 'Stremio') {
     const l = link(it);
-    url = l.url === undefined ? await l.done : l.url;
+    file = l.file === undefined ? await l.done : l.file;
   }
-  if (!url) { location.href = inStremio(it); return; }
-  if (native) {
-    native.postMessage({ do: 'play', url, at: it.next ? 0 : it.at / 1000, id: it.id, type: it.type, video: it.video, name: it.name, poster: it.poster,
-      season: it.season ?? null, episode: it.episode ?? null });
-    return;
-  }
-  hand(it, url, with_);
-  location.href = APPS[with_](encodeURIComponent(url));
+  if (file) start(it, file); else location.href = inStremio(it);
 }
 
-function pick(it, url, words) {
+function start(it, file) {
+  if (!native) {
+    hand(it, file, player());
+    location.href = APPS[player()](encodeURIComponent(file.url), it.next ? 0 : it.at);
+    return;
+  }
+  const last = opened(it, file);
+  native.postMessage({ do: 'play', url: file.url, at: it.next ? 0 : it.at / 1000, id: it.id, type: it.type, video: it.video, name: it.name, poster: it.poster,
+    season: it.season ?? null, episode: it.episode ?? null, lastFile: last });
+}
+
+function opened(it, file) {
+  const last = { video: it.video, name: file.name || '', t: Date.now() };
+  remember(it.id, { ...last, url: file.url });
+  it.lastFile = last;
+  links.set(it.video, { t: last.t, want: wanted(it), file: { url: file.url, name: last.name, exact: true }, picked: true, done: Promise.resolve(file) });
+  return last;
+}
+
+let listing = 0;
+async function pickFile(it) {
+  const mine = ++listing, seen = new Set();
+  $('ask').textContent = 'Looking for files';
+  $('apps').replaceChildren();
+  $('pick').hidden = false;
+  const last = lastFile(it);
+  let lists = [];
+  try { lists = await offers(store.get('key'), it, json); } catch { /* no connection */ }
+  for (const l of lists) for (const s of await l) {
+    if (mine !== listing) return;
+    const name = fileName(s), about = [size(s), (s.name || '').replace(/\s+/g, ' ').trim()].filter(Boolean).join(' · ');
+    if (seen.has(s.url) || seen.size >= 100) continue;
+    seen.add(s.url);
+    const b = el('button', 'file');
+    b.append(el('span', '', name || 'No name'), el('small', '', about));
+    if (last && last.video === it.video && sameFile(last.name, name)) b.setAttribute('aria-current', 'true');
+    b.onclick = () => { closePick(); start(it, { url: s.url, name }); };
+    $('apps').append(b);
+    $('ask').textContent = 'Choose a file';
+  }
+  if (mine === listing && !seen.size) $('ask').textContent = 'No files right now. Try again in a moment.';
+}
+
+function size(s) {
+  const b = s.behaviorHints && s.behaviorHints.videoSize;
+  return b > 0 ? b >= 1e9 ? (b / 1e9).toFixed(1) + ' GB' : Math.round(b / 1e6) + ' MB' : '';
+}
+
+function pick(it, file, words) {
+  listing++;
   $('ask').textContent = words;
   $('apps').replaceChildren(...[...Object.keys(APPS), 'Stremio'].map(name => {
     const a = el('a', '', name === 'Stremio' ? 'Open its page in Stremio' : name);
-    a.href = name === 'Stremio' ? inStremio(it) : APPS[name](encodeURIComponent(url));
-    a.onclick = () => name === 'Stremio' ? closePick() : hand(it, url, name);
+    a.href = name === 'Stremio' ? inStremio(it) : APPS[name](encodeURIComponent(file.url), it.next ? 0 : it.at);
+    a.onclick = () => name === 'Stremio' ? closePick() : hand(it, file, name);
     return a;
   }));
   $('pick').hidden = false;
 }
 
-function closePick() { $('pick').hidden = true; }
+function closePick() { listing++; $('pick').hidden = true; }
 
 let handed = null;
-function hand(it, url, name) {
+function hand(it, file, name) {
   clearTimeout(handed && handed.timer);
-  const mine = handed = { it, name };
+  const mine = handed = { it, file, name };
   mine.timer = setTimeout(() => {
-    if (handed !== mine || document.hidden) return;
+    if (handed !== mine || document.hidden || mac) return;
     mine.late = Date.now();
     if (store.get('app') === name) store.set('app', null);
     foot();
-    pick(it, url, `${name} did not open. Is it on this device? Pick another:`);
+    pick(it, file, `${name} did not open. Is it on this device? Pick another:`);
   }, 2500);
 }
 
 function gone() {
   if (!handed) return;
-  const { it, name, timer, late } = handed;
+  const { it, file, name, timer, late } = handed;
   handed = null;
   clearTimeout(timer);
   if (late && Date.now() - late > 15e3) return;
   store.set('app', name);
   foot();
   closePick();
+  opened(it, file);
   store.set('started', { it, from: Date.now() });
   const p = { ...it, when: Date.now(), at: Math.max(it.at, 3e4) };
   keep([p]);
-  const change = raws.size ? merged(raws.get(p.id), p, new Date().toISOString()) : null;
-  if (change) fetch(API + 'datastorePut', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ authKey: store.get('key'), collection: 'libraryItem', changes: [change] }) }).catch(() => {});
+  const now = new Date().toISOString();
+  const changes = raws.size ? [merged(raws.get(p.id), p, now), shelf(raws.get(SHELF), [p], now)].filter(Boolean) : [];
+  if (changes.length) fetch(API + 'datastorePut', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ authKey: store.get('key'), collection: 'libraryItem', changes }) }).catch(() => {});
   setTimeout(refresh, 3000);
 }
 
@@ -667,6 +800,7 @@ function back() {
 }
 
 async function which(it, season) {
+  listing++;
   const about = await episodes(it), v = about ? about.v.filter(e => e[1] || e[1] == null) : [];
   if (!v.length) { $('status').textContent = 'No episode list. Try again in a moment.'; return; }
   const seasons = [...new Set(v.map(e => e[1]))], last = v.findIndex(e => e[0] === it.video);
@@ -730,19 +864,22 @@ $('onward').onclick = async () => {
   await tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 2, length: 0, when: Date.now() }]);
 };
 $('with').onclick = async () => {
-  const it = items.find(i => i.id === chosen), url = it && await link(it).done;
-  if (url) pick(it, url, 'Play in');
+  const it = items.find(i => i.id === chosen), l = it && link(it), file = l && (l.file || await l.done);
+  if (file) pick(it, file, 'Play in');
 };
 $('shut').onclick = closePick;
 $('episode').onclick = () => { const it = items.find(i => i.id === chosen); if (it && it.type !== 'movie') which(it); };
+$('file').onclick = () => { const it = items.find(i => i.id === chosen); if (it) pickFile(it); };
 foot();
 document.addEventListener('pointerdown', () => { if (handed && handed.late) handed = null; });
 document.addEventListener('visibilitychange', () => { if (document.hidden) gone(); else back(); });
 window.addEventListener('pagehide', gone);
+if (mac) window.addEventListener('blur', gone);
 
 let taking = false;
 window.fromIINA = async plays => {
   const key = store.get('key'), upTo = store.get('iina') || 0;
+  if (key && !store.get('filed')) { store.set('filed', true); before(plays, upTo); }
   const news = plays.filter(p => p.when > upTo && p.at >= 3e4 && p.length > 3e5);
   if (!key || taking || !news.length) return;
   taking = true;
@@ -756,12 +893,27 @@ window.fromIINA = async plays => {
     const names = new Map(), known = [];
     for (const p of news) {
       if (!p.id && !names.has(p.file)) names.set(p.file, await identify(p.file, json));
-      const it = p.id ? { ...p } : names.get(p.file);
-      if (it) known.push({ ...it, at: p.at, length: p.length, when: p.when });
+      const { url, file, ...told } = p, it = p.id ? told : names.get(file);
+      if (!it) continue;
+      const last = { video: it.video, name: (p.lastFile && p.lastFile.name) || file, t: p.when };
+      known.push({ ...it, at: p.at, length: p.length, when: p.when, lastFile: last });
+      const had = (store.get('files') || {})[it.id];
+      if (/^https:/.test(url || '') && !(had && had.t > p.when)) remember(it.id, { ...last, url });
     }
     if (await tell(known)) store.set('iina', Math.max(...news.map(p => p.when)));
   } catch { /* the next round */ } finally { taking = false; }
 };
+
+async function before(plays, upTo) {
+  const old = plays.filter(p => p.when <= upTo && p.at >= 3e4 && p.length > 3e5 && /^https:/.test(p.url || '')).sort((a, b) => b.when - a.when).slice(0, 60);
+  for (const p of old) {
+    const it = p.id ? p : await identify(p.file, json).catch(() => null), had = it && (store.get('files') || {})[it.id];
+    if (it && !(had && had.t >= p.when)) remember(it.id, { video: it.video, name: p.file, t: p.when, url: p.url });
+  }
+  links.clear();
+  const now = items.find(i => i.id === chosen);
+  if (now) ready(now);
+}
 
 function paint(url, instead) {
   if (url === artNow) return;
