@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="a4db31950255">
+<html lang="en" data-v="5d5ab22ace90">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -534,15 +534,17 @@ async function suppose(all) {
 
 const markedSince = () => Date.parse((raws.get(MARKED) || {}).name) || 0;
 
-let marking = false;
+let marking = false, markedAt = 0;
 async function mark() {
   const key = store.get('key'), since = markedSince();
   if (marking || !key || !raws.size || Date.now() - (store.get('nomark') || 0) < 864e5) return;
   const bare = r => isTitle(r) && !!picture(r) && !marked(r) && changedAt(r) > 0 && (!since || Date.now() - changedAt(r) > 6e4);
-  if (since && ![...raws.values()].some(bare)) return;
+  if (Date.now() - markedAt < 6e4 || (since && ![...raws.values()].some(bare))) return;
   marking = true;
+  markedAt = Date.now();
   const get = async ids => { const got = await json(API + 'datastoreGet', { authKey: key, collection: 'libraryItem', ids: ids || [], all: !ids }); if (!Array.isArray(got.result)) throw new Error('library'); return got.result; };
   const put = async changes => { const r = await json(API + 'datastorePut', { authKey: key, collection: 'libraryItem', changes }); if (r.error) throw new Error('library'); };
+  const taken = done => learn(done.filter(r => raws.has(r._id) && changedAt(raws.get(r._id)) === changedAt(r) - 1));
   try {
     if (!since) {
       const all = await get(), quiet = r => r.state.timeOffset > 1 || (r.type === 'movie' && r.state.flaggedWatched);
@@ -554,10 +556,12 @@ async function mark() {
           store.set('nomark', Date.now());
           return note(`marks: not kept (${!!back && marked(back)}, ${back ? changedAt(back) - changedAt(one) : 'gone'} ms)`);
         }
+        taken([back]);
       }
     }
-    const list = (await get()).filter(bare);
-    if (list.length) await put(list.map(remarked));
+    const list = (await get()).filter(bare), done = list.map(remarked);
+    if (done.length) await put(done);
+    taken(done);
     if (!since) {
       const left = (await get()).filter(bare).length;
       if (left > 5) { store.set('nomark', Date.now()); return note(`marks: ${left} of ${list.length} not kept`); }
@@ -598,8 +602,6 @@ async function look(key, all) {
   raws = new Map(got.map(r => [r._id, r]));
   marks = new Map();
   allAt = Date.now();
-  for (const r of got.filter(isTitle).sort((x, y) => changedAt(y) - changedAt(x)).slice(0, 8)) note('last ' + facts(r));
-  for (const id of ['tt0468569']) if (raws.has(id)) note('look ' + facts(raws.get(id)));
   return true;
 }
 
