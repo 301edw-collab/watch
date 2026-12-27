@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="5d5ab22ace90">
+<html lang="en" data-v="2d854b73c267">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -32,7 +32,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 #home { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: flex-end;
   padding-bottom: max(18px, env(safe-area-inset-bottom)); }
 #info { padding: 0 var(--side); display: flex; flex-direction: column; gap: 6px; }
-#name { font-size: clamp(28px, 7.5vw, 44px); line-height: 1.05; font-weight: 600; letter-spacing: -.02em; text-wrap: balance;
+#name { font-size: clamp(28px, 7.5vw, 44px); line-height: 1.05; padding-bottom: .1em; margin-bottom: -.1em; font-weight: 600; letter-spacing: -.02em; text-wrap: balance;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 #episode { font-size: 19px; line-height: 1.3; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #left { font-size: 15px; color: var(--dim); }
@@ -589,6 +589,7 @@ async function look(key, all) {
     if (ids.length <= 40) {
       if (ids.length) {
         const got = await ask('datastoreGet', { ids, all: false });
+        if (store.get('key') !== key) return false;
         learn(got);
         for (const r of got.slice(0, 4)) if (isTitle(r)) note('entry ' + facts(r));
         note(`news: ${ids.length}, ${((Date.now() - Math.max(...ids.map(id => now.get(id)))) / 1000).toFixed(1)} s after it was written`);
@@ -599,6 +600,7 @@ async function look(key, all) {
     }
   }
   const got = await ask('datastoreGet', { ids: [], all: true });
+  if (store.get('key') !== key) return false;
   raws = new Map(got.map(r => [r._id, r]));
   marks = new Map();
   allAt = Date.now();
@@ -894,7 +896,7 @@ function start(it, file) {
   const last = opened(it, file);
   native.postMessage({ do: 'play', url: file.url, at: it.next ? 0 : it.at / 1000, id: it.id, type: it.type, video: it.video, name: it.name, poster: it.poster,
     season: it.season ?? null, episode: it.episode ?? null, lastFile: last });
-  tell([{ ...it, when: last.t, at: Math.max(it.at, 3e4), lastFile: last }]);
+  tell([{ ...it, when: stamp(it), at: Math.max(it.at, 3e4), lastFile: last }]);
 }
 
 function opened(it, file) {
@@ -968,7 +970,7 @@ function gone() {
   closePick();
   opened(it, file);
   store.set('started', { it, from: Date.now() });
-  const p = { ...it, when: Date.now(), at: Math.max(it.at, 3e4) };
+  const p = { ...it, when: stamp(it), at: Math.max(it.at, 3e4) };
   keep([p]);
   const now = new Date().toISOString();
   const changes = raws.size ? [merged(raws.get(p.id), p, now), shelf(raws.get(SHELF), [p], now)].filter(Boolean) : [];
@@ -1001,7 +1003,7 @@ async function which(it, season) {
     const list = v.filter(e => e[1] === now).map(e => {
       const b = say(`${e[2]}  ${/^episode \d+$/i.test(e[3]) ? '' : e[3]}`.trim(), () => {
         closePick();
-        tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 3e4, length: 0, when: Date.now() }]);
+        tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 3e4, length: 0, when: stamp(it) }]);
       });
       b.dataset.id = e[0];
       return b;
@@ -1028,11 +1030,24 @@ let sending = Promise.resolve();
 const flush = () => sending = sending.catch(() => {}).then(async () => {
   const key = store.get('key'), out = store.get('out') || [];
   if (!key || !out.length) return 0;
-  const n = await record(key, out, { json, episodes, learn });
+  const n = await record(key, out, { json, episodes, learn: done => learn(done.filter(r => seenAt(raws.get(r._id)) <= seenAt(r))) });
   store.set('out', (store.get('out') || []).filter(p => !out.some(o => o.id === p.id && o.when === p.when)));
   note(`shared ${n} of ${out.length}: ` + out.map(p => p.name + ' ' + code(p)).join(', '));
   return n;
 });
+
+// What is done here comes after what is already known of the title, however quickly it follows: merged() drops a play within a second of the last.
+const seenAt = r => Date.parse(((r && r.state) || {}).lastWatched) || 0;
+const stamp = it => Math.max(Date.now(), (seenAt(raws.get(it.id)) || it.when || 0) + 1001);
+
+// The title as last changed here, which the list on screen may not show yet.
+async function latest(id) {
+  const it = items.find(i => i.id === id), r = raws.get(id);
+  if (!it || !r || seenAt(r) <= it.when) return it;
+  const now = { ...it, title: '', ...read(r) };
+  await complete(now);
+  return now;
+}
 
 async function tell(plays) {
   keep(plays);
@@ -1053,9 +1068,9 @@ async function tell(plays) {
 
 $('go').onclick = play;
 $('onward').onclick = async () => {
-  const it = items.find(i => i.id === chosen), about = it && await episodes(it), e = about && after(about.v, it);
+  const it = await latest(chosen), about = it && await episodes(it), e = about && after(about.v, it);
   if (!e) { $('status').textContent = 'That is the latest episode.'; return; }
-  await tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 2, length: 0, when: Date.now() }]);
+  await tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 2, length: 0, when: stamp(it) }]);
 };
 $('with').onclick = async () => {
   const it = items.find(i => i.id === chosen), l = it && link(it), file = l && (l.file || await l.done);
@@ -1223,6 +1238,15 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 
 function signOut() {
   try { localStorage.clear(); } catch { /* nothing kept */ }
+  clearTimeout(soon);
+  clearTimeout(handed && handed.timer);
+  handed = addons = null;
+  links.clear();
+  raws = new Map();
+  marks = new Map();
+  allAt = 0;
+  round++;
+  closePick();
   items = [];
   chosen = null;
   $('row').replaceChildren();
@@ -1290,6 +1314,11 @@ window.addEventListener('focus', () => { busyAt = Date.now(); if (Date.now() - c
 setTimeout(pulse, 1e3);
 $('again').onclick = $('again2').onclick = reload;
 document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('pick').hidden) {
+    e.preventDefault();
+    if (handed && handed.late) handed = null;
+    return closePick();
+  }
   const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
   if (step && items.length) {
     e.preventDefault();
