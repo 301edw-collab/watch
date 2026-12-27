@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="3c651c4d901d">
+<html lang="en" data-v="1606f0f466d8">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -63,6 +63,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 #foot { gap: 18px; }
 #status { margin-right: auto; }
 #foot button { min-height: 32px; flex: none; }
+#undo { align-self: flex-start; min-height: 44px; color: var(--dim); font-size: 17px; }
 
 #pick { position: fixed; left: 0; right: 0; bottom: 0; z-index: 2; background: #17181c; padding: 24px max(24px, calc(50vw - 260px)) max(20px, env(safe-area-inset-bottom)); }
 #ask { font-size: 18px; line-height: 1.35; color: var(--dim); margin-bottom: 6px; }
@@ -124,7 +125,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
     <div id="do"><button id="go">Play</button><button id="onward">Next episode</button><button id="again" aria-label="Reload"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20.5 3v4.6h-4.6"/></svg></button></div>
   </section>
   <div id="row" role="listbox" aria-label="Continue watching"></div>
-  <div id="foot"><span id="status"></span><button id="with"></button><button id="plays" hidden></button><button id="out">Sign out</button></div>
+  <div id="foot"><span id="status"></span><button id="with"></button><button id="plays" hidden></button><button id="clear">Clear history</button><button id="out">Sign out</button></div>
 </main>
 
 <div id="pick" role="dialog" aria-labelledby="ask" hidden>
@@ -137,6 +138,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
   <h1>Nothing in progress</h1>
   <p>Start something in Stremio and it will show up here.</p>
   <button class="main" id="again2">Reload</button>
+  <button id="undo" hidden>Undo clear</button>
 </main>
 
 <main id="signin" hidden>
@@ -208,6 +210,32 @@ async function identify(raw, get) {
   return { ...it, season: n.season, episode: n.episode, video: `${meta.id}:${n.season}:${n.episode}` };
 }
 
+const MARK = '#watching', MARKED = 'watching:marked';
+const marked = r => (r.poster || '').endsWith(MARK);
+const picture = r => /^https?:/.test(r.poster || '') ? r.poster.split('#')[0] : /^tt\d+$/.test(r._id) ? `https://images.metahub.space/poster/small/${r._id}/img` : '';
+const withMark = r => picture(r) ? { ...r, poster: picture(r) + MARK } : r;
+const isTitle = r => !!r && !!r.state && /^(movie|series)$/.test(r.type);
+const changedAt = r => Date.parse(r._mtime) || 0;
+
+function vanished(r, now, since) {
+  const changed = changedAt(r);
+  return since && isTitle(r) && !!picture(r) && !marked(r) && changed > since && changed > (Date.parse(r.state.lastWatched) || 0) + 1e4 && now - changed < 2 * 864e5 ? changed : 0;
+}
+
+const remarked = r => ({ ...withMark(r), _mtime: new Date(changedAt(r) + 1).toISOString() });
+
+const hidden = (id, name, now) => ({ _id: id, type: 'other', name, poster: null, posterShape: 'poster', removed: true, temp: false, _ctime: now, _mtime: now,
+  behaviorHints: { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false },
+  state: { lastWatched: now, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0, duration: 0,
+    video_id: null, watched: null, noNotif: true, season: 0, episode: 0 } });
+
+function cleared(all, now) {
+  const files = all.find(r => r._id === SHELF);
+  return [...all.filter(r => isTitle(r) && r.state.timeOffset > 0).map(r => ({ ...withMark(r), _mtime: now,
+    state: { ...r.state, video_id: r.state.video_id || r._id, timeOffset: 0, lastWatched: now } })),
+    ...(files ? [{ ...files, name: '{}', _mtime: now }] : [])];
+}
+
 function merged(was, p, now) {
   const s = (was && was.state) || {};
   const seen = Date.parse(s.lastWatched) || 0, blank = !!was && !s.video_id && !s.timeOffset;
@@ -215,7 +243,7 @@ function merged(was, p, now) {
   const over = p.at === 0;
   if (over && !was) return null;
   const iso = new Date(blank ? Math.max(p.when, seen) : p.when).toISOString(), same = s.video_id === p.video;
-  return {
+  return withMark({
     ...(was || { _id: p.id, type: p.type, name: p.name, poster: p.poster, posterShape: 'poster', _ctime: now,
       behaviorHints: { defaultVideoId: p.type === 'movie' ? p.id : null, featuredVideoId: null, hasScheduledVideos: false } }),
     removed: was ? was.removed : true, temp: was ? was.temp || was.removed : true, _mtime: now,
@@ -223,7 +251,7 @@ function merged(was, p, now) {
       lastWatched: iso, video_id: p.video, timeOffset: Math.round(p.at), duration: Math.round(p.length || (same ? s.duration : 0) || 0),
       ...(p.season != null ? { season: p.season, episode: p.episode } : {}),
       ...(over && p.type === 'movie' ? { timesWatched: (s.timesWatched || 0) + 1, flaggedWatched: 1 } : {}) },
-  };
+  });
 }
 
 const SHELF = 'watching:files';
@@ -241,11 +269,7 @@ function shelf(was, plays, now) {
   }
   if (!news) return null;
   const name = JSON.stringify(Object.fromEntries(Object.entries(all).sort((a, b) => b[1].t - a[1].t).slice(0, 80)));
-  return { _id: SHELF, type: 'other', poster: null, posterShape: 'poster', _ctime: now,
-    behaviorHints: { defaultVideoId: null, featuredVideoId: null, hasScheduledVideos: false },
-    state: { lastWatched: now, timeWatched: 0, timeOffset: 0, overallTimeWatched: 0, timesWatched: 0, flaggedWatched: 0, duration: 0,
-      video_id: null, watched: null, noNotif: true, season: 0, episode: 0 },
-    ...(was || {}), name, removed: true, temp: false, _mtime: now };
+  return { ...hidden(SHELF, name, now), ...(was || {}), name, removed: true, temp: false, _mtime: now };
 }
 
 const SETTLE = 4e3;
@@ -258,17 +282,18 @@ function handedOver(raw, now) {
   return now - when < 2 * 864e5 && (s.timeOffset === 1 || now - when > SETTLE) ? when : 0;
 }
 
-function played(raw, had, v, when) {
+function played(raw, had, v, when, opened) {
   const s = raw.state, p = { id: raw._id, type: raw.type, name: raw.name, poster: raw.poster, when, at: 3e4, length: 0 };
   let e = null;
   if (raw.type !== 'movie') {
     v = v.filter(x => x[1] !== 0);
     const i = v.findIndex(x => x[0] === s.video_id), out = v.filter(x => !(Date.parse(x[4]) > Date.now()));
     e = !s.video_id ? v.find(x => (s.watched || '').startsWith(x[0] + ':')) || v[0]
-      : s.timeOffset === 1 ? v[i - 1] : i >= 0 && v[i] === out[out.length - 1] ? v[i] : null;
+      : s.timeOffset === 1 ? v[i - 1] : i >= 0 && (opened || v[i] === out[out.length - 1]) ? v[i] : null;
     if (!e) return null;
     Object.assign(p, { video: e[0], season: e[1], episode: e[2] });
   } else p.video = raw._id;
+  if (opened && s.video_id === p.video && s.timeOffset > 6e4 && s.timeOffset < (s.duration || Infinity) * DONE) return { ...p, at: s.timeOffset, length: s.duration || 0 };
   const midway = had && had.video === p.video && had.at > 6e4 && (!had.length || had.at < had.length * DONE);
   return midway ? { ...p, at: had.at, length: had.length } : p;
 }
@@ -441,7 +466,7 @@ function numbers(videoId, itemId) {
 
 function read(raw) {
   const s = raw.state || {};
-  const it = { id: raw._id, type: raw.type, name: raw.name || '', poster: raw.poster || '', video: s.video_id || '',
+  const it = { id: raw._id, type: raw.type, name: raw.name || '', poster: (raw.poster || '').split('#')[0], video: s.video_id || '',
     at: s.timeOffset || 0, length: s.duration || 0, when: Date.parse(s.lastWatched) || Date.parse(raw._mtime) || 0 };
   Object.assign(it, numbers(it.video, it.id));
   if (it.episode == null && s.episode > 0) { it.season = s.season; it.episode = s.episode; }
@@ -487,16 +512,54 @@ async function complete(it) {
 
 async function suppose(all) {
   const plays = [];
+  const since = markedSince();
   for (const r of all || []) {
-    const when = r && r.state && /^(movie|series)$/.test(r.type) && (!r.removed || r.temp) && handedOver(r, Date.now());
+    if (!isTitle(r)) continue;
+    const opened = vanished(r, Date.now(), since), when = opened || ((!r.removed || r.temp) && handedOver(r, Date.now()));
     if (!when) continue;
     const about = r.type === 'movie' ? null : await episodes({ id: r._id, type: r.type });
-    const p = played(r, items.find(i => i.id === r._id), about ? about.v : [], when);
+    const p = played(r, items.find(i => i.id === r._id), about ? about.v : [], when, !!opened);
     if (p) plays.push(p);
   }
   if (!plays.length) return false;
   keep(plays);
   return (await flush()) > 0;
+}
+
+const markedSince = () => Date.parse((raws.get(MARKED) || {}).name) || 0;
+
+let marking = false;
+async function mark() {
+  const key = store.get('key'), since = markedSince();
+  if (marking || !key || !raws.size || Date.now() - (store.get('nomark') || 0) < 864e5) return;
+  const bare = r => isTitle(r) && !!picture(r) && !marked(r) && changedAt(r) > 0 && (!since || Date.now() - changedAt(r) > 10 * 6e4);
+  if (since && ![...raws.values()].some(bare)) return;
+  marking = true;
+  const get = async ids => { const got = await json(API + 'datastoreGet', { authKey: key, collection: 'libraryItem', ids: ids || [], all: !ids }); if (!Array.isArray(got.result)) throw new Error('library'); return got.result; };
+  const put = async changes => { const r = await json(API + 'datastorePut', { authKey: key, collection: 'libraryItem', changes }); if (r.error) throw new Error('library'); };
+  try {
+    if (!since) {
+      const all = await get(), quiet = r => r.state.timeOffset > 1 || (r.type === 'movie' && r.state.flaggedWatched);
+      const one = all.find(r => bare(r) && quiet(r));
+      if (one) {
+        await put([remarked(one)]);
+        const [back] = await get([one._id]);
+        if (!back || !marked(back) || Math.abs(changedAt(back) - changedAt(one)) > 5) {
+          store.set('nomark', Date.now());
+          return note(`marks: not kept (${!!back && marked(back)}, ${back ? changedAt(back) - changedAt(one) : 'gone'} ms)`);
+        }
+      }
+    }
+    const list = (await get()).filter(bare);
+    if (list.length) await put(list.map(remarked));
+    if (!since) {
+      const left = (await get()).filter(bare).length;
+      if (left > 5) { store.set('nomark', Date.now()); return note(`marks: ${left} of ${list.length} not kept`); }
+      const now = new Date().toISOString();
+      await put([hidden(MARKED, now, now)]);
+    }
+    note(`marks: ${list.length} put`);
+  } catch { /* at the next round */ } finally { marking = false; }
 }
 
 let marks = new Map(), allAt = 0;
@@ -560,6 +623,7 @@ async function refresh(all = true) {
     if (await suppose([...raws.values()])) news = true;
     if (store.get('key') !== key) return;
     if (news || all) await arrange();
+    if (all || !markedSince()) mark();
     if (news) busyAt = Date.now();
     checkedAt = Date.now();
     failed = false;
@@ -638,6 +702,7 @@ function show() {
   $('info').hidden = false;
   $('home').hidden = !items.length;
   $('empty').hidden = !!items.length;
+  $('undo').hidden = !store.get('cleared');
   if (!items.length) { paint(''); return; }
   const fresh = items[0].id !== first;
   first = items[0].id;
@@ -984,6 +1049,50 @@ $('with').onclick = async () => {
   if (file) pick(it, file, 'Play in');
 };
 $('shut').onclick = closePick;
+
+$('clear').onclick = () => {
+  listing++;
+  $('ask').textContent = 'Clear all history? This empties the list on all your devices, and Continue watching in Stremio. Your Stremio library stays.';
+  const b = el('button', '', 'Clear all history');
+  b.onclick = () => { closePick(); clearAll(); };
+  $('apps').replaceChildren(b);
+  $('pick').hidden = false;
+};
+async function save(changes) {
+  const got = await json(API + 'datastorePut', { authKey: store.get('key'), collection: 'libraryItem', changes });
+  if (got.error) throw new Error('library');
+  learn(changes);
+  await arrange();
+}
+async function clearAll() {
+  $('status').textContent = 'Clearing';
+  try {
+    await flush().catch(() => {});
+    await look(store.get('key'), true);
+    const changes = cleared([...raws.values()], new Date().toISOString()), was = changes.map(r => raws.get(r._id));
+    if (changes.length) await save(changes);
+    store.set('cleared', was);
+    for (const k of ['out', 'started']) store.set(k, null);
+    store.set('files', {});
+    store.set('iina', Date.now());
+    links.clear();
+    chosen = null;
+    note(`cleared: ${was.length}`);
+    $('status').textContent = '';
+    show();
+  } catch { $('status').textContent = 'Not cleared. Try again.'; }
+}
+$('undo').onclick = async () => {
+  const was = store.get('cleared') || [], now = new Date().toISOString();
+  const back = was.filter(r => { const is = raws.get(r._id); return !is || r._id === SHELF || !(is.state.timeOffset > 0); })
+    .map(r => r._id === SHELF ? { ...r, _mtime: now } : { ...withMark(r), _mtime: now, state: { ...r.state, timeOffset: Math.max(2, r.state.timeOffset) } });
+  try {
+    await save(back);
+    store.set('cleared', null);
+    note(`cleared, and back: ${back.length}`);
+    show();
+  } catch { /* the button is still there */ }
+};
 $('episode').onclick = () => { const it = items.find(i => i.id === chosen); if (it && it.type !== 'movie') which(it); };
 $('file').onclick = () => { const it = items.find(i => i.id === chosen); if (it) pickFile(it); };
 foot();
