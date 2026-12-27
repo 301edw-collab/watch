@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="1606f0f466d8">
+<html lang="en" data-v="a4db31950255">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -272,6 +272,12 @@ function shelf(was, plays, now) {
   return { ...hidden(SHELF, name, now), ...(was || {}), name, removed: true, temp: false, _mtime: now };
 }
 
+const OPENED = 'watching:opened';
+function openedAs(note, id, when) {
+  const o = shelved(note);
+  return o.id === id && o.t <= when + 2e3 && when - o.t < 36e5 ? o.v : null;
+}
+
 const SETTLE = 4e3;
 const OWN_ONES = Date.parse('2026-12-25T23:05:00Z');
 
@@ -282,14 +288,14 @@ function handedOver(raw, now) {
   return now - when < 2 * 864e5 && (s.timeOffset === 1 || now - when > SETTLE) ? when : 0;
 }
 
-function played(raw, had, v, when, opened) {
+function played(raw, had, v, when, opened, as) {
   const s = raw.state, p = { id: raw._id, type: raw.type, name: raw.name, poster: raw.poster, when, at: 3e4, length: 0 };
   let e = null;
   if (raw.type !== 'movie') {
     v = v.filter(x => x[1] !== 0);
     const i = v.findIndex(x => x[0] === s.video_id), out = v.filter(x => !(Date.parse(x[4]) > Date.now()));
-    e = !s.video_id ? v.find(x => (s.watched || '').startsWith(x[0] + ':')) || v[0]
-      : s.timeOffset === 1 ? v[i - 1] : i >= 0 && (opened || v[i] === out[out.length - 1]) ? v[i] : null;
+    e = v.find(x => x[0] === as) || (!s.video_id ? v.find(x => (s.watched || '').startsWith(x[0] + ':')) || v[0]
+      : s.timeOffset === 1 ? v[i - 1] : i >= 0 && (opened || v[i] === out[out.length - 1]) ? v[i] : null);
     if (!e) return null;
     Object.assign(p, { video: e[0], season: e[1], episode: e[2] });
   } else p.video = raw._id;
@@ -518,7 +524,7 @@ async function suppose(all) {
     const opened = vanished(r, Date.now(), since), when = opened || ((!r.removed || r.temp) && handedOver(r, Date.now()));
     if (!when) continue;
     const about = r.type === 'movie' ? null : await episodes({ id: r._id, type: r.type });
-    const p = played(r, items.find(i => i.id === r._id), about ? about.v : [], when, !!opened);
+    const p = played(r, items.find(i => i.id === r._id), about ? about.v : [], when, !!opened, openedAs(raws.get(OPENED), r._id, when));
     if (p) plays.push(p);
   }
   if (!plays.length) return false;
@@ -532,7 +538,7 @@ let marking = false;
 async function mark() {
   const key = store.get('key'), since = markedSince();
   if (marking || !key || !raws.size || Date.now() - (store.get('nomark') || 0) < 864e5) return;
-  const bare = r => isTitle(r) && !!picture(r) && !marked(r) && changedAt(r) > 0 && (!since || Date.now() - changedAt(r) > 10 * 6e4);
+  const bare = r => isTitle(r) && !!picture(r) && !marked(r) && changedAt(r) > 0 && (!since || Date.now() - changedAt(r) > 6e4);
   if (since && ![...raws.values()].some(bare)) return;
   marking = true;
   const get = async ids => { const got = await json(API + 'datastoreGet', { authKey: key, collection: 'libraryItem', ids: ids || [], all: !ids }); if (!Array.isArray(got.result)) throw new Error('library'); return got.result; };
@@ -564,6 +570,7 @@ async function mark() {
 
 let marks = new Map(), allAt = 0;
 const learn = changes => { for (const r of changes) raws.set(r._id, r); };
+const facts = r => { const s = r.state || {}; return `${r._id} ${(r.name || '').slice(0, 24)}: ${marked(r) ? 'marked' : 'no mark'}, changed ${r._mtime}, watched ${s.lastWatched}, at ${s.timeOffset}, times ${s.timesWatched}, flag ${s.flaggedWatched}, video ${s.video_id}${r.removed ? ', removed' : ''}${r.temp ? ', temp' : ''}`; };
 
 async function look(key, all) {
   const ask = (what, more, patience) => json(API + what, { authKey: key, collection: 'libraryItem', ...more }, patience).then(got => {
@@ -577,7 +584,9 @@ async function look(key, all) {
     const lost = [...raws.keys()].filter(id => marks.has(id) && !now.has(id));
     if (ids.length <= 40) {
       if (ids.length) {
-        learn(await ask('datastoreGet', { ids, all: false }));
+        const got = await ask('datastoreGet', { ids, all: false });
+        learn(got);
+        for (const r of got.slice(0, 4)) if (isTitle(r)) note('entry ' + facts(r));
         note(`news: ${ids.length}, ${((Date.now() - Math.max(...ids.map(id => now.get(id)))) / 1000).toFixed(1)} s after it was written`);
       }
       for (const id of lost) raws.delete(id);
@@ -589,6 +598,8 @@ async function look(key, all) {
   raws = new Map(got.map(r => [r._id, r]));
   marks = new Map();
   allAt = Date.now();
+  for (const r of got.filter(isTitle).sort((x, y) => changedAt(y) - changedAt(x)).slice(0, 8)) note('last ' + facts(r));
+  for (const id of ['tt0468569']) if (raws.has(id)) note('look ' + facts(raws.get(id)));
   return true;
 }
 
@@ -623,7 +634,7 @@ async function refresh(all = true) {
     if (await suppose([...raws.values()])) news = true;
     if (store.get('key') !== key) return;
     if (news || all) await arrange();
-    if (all || !markedSince()) mark();
+    mark();
     if (news) busyAt = Date.now();
     checkedAt = Date.now();
     failed = false;
@@ -1053,9 +1064,10 @@ $('shut').onclick = closePick;
 $('clear').onclick = () => {
   listing++;
   $('ask').textContent = 'Clear all history? This empties the list on all your devices, and Continue watching in Stremio. Your Stremio library stays.';
-  const b = el('button', '', 'Clear all history');
+  const b = el('button', '', 'Clear all history'), it = items.find(i => i.id === chosen), one = el('button', '', it ? `Remove only ${it.name}` : '');
   b.onclick = () => { closePick(); clearAll(); };
-  $('apps').replaceChildren(b);
+  one.onclick = () => { closePick(); clearOne(it.id); };
+  $('apps').replaceChildren(...(it ? [one] : []), b);
   $('pick').hidden = false;
 };
 async function save(changes) {
@@ -1081,6 +1093,17 @@ async function clearAll() {
     $('status').textContent = '';
     show();
   } catch { $('status').textContent = 'Not cleared. Try again.'; }
+}
+async function clearOne(id) {
+  try {
+    await flush().catch(() => {});
+    await look(store.get('key'), true);
+    const changes = raws.has(id) ? cleared([raws.get(id)], new Date().toISOString()) : [];
+    if (changes.length) await save(changes);
+    chosen = null;
+    note(`removed: ${changes.length}`);
+    show();
+  } catch { $('status').textContent = 'Not removed. Try again.'; }
 }
 $('undo').onclick = async () => {
   const was = store.get('cleared') || [], now = new Date().toISOString();
