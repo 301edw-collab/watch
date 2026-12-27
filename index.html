@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="38c119b94d62">
+<html lang="en" data-v="3c651c4d901d">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -124,7 +124,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
     <div id="do"><button id="go">Play</button><button id="onward">Next episode</button><button id="again" aria-label="Reload"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20.5 3v4.6h-4.6"/></svg></button></div>
   </section>
   <div id="row" role="listbox" aria-label="Continue watching"></div>
-  <div id="foot"><span id="status"></span><button id="with"></button><button id="out">Sign out</button></div>
+  <div id="foot"><span id="status"></span><button id="with"></button><button id="plays" hidden></button><button id="out">Sign out</button></div>
 </main>
 
 <div id="pick" role="dialog" aria-labelledby="ask" hidden>
@@ -353,25 +353,31 @@ async function offers(key, it, json) {
   ]).then(r => (r.streams || []).filter(s => /^https:/.test(s.url || '')), () => []));
 }
 
-async function freshLink(key, it, json, want) {
+async function freshLink(key, it, json, want, later) {
   const same = !!want && want.video === (it.video || it.id), asked = await offers(key, it, json), lists = [];
   return new Promise(done => {
-    const instead = () => {
+    const instead = early => {
       const i = lists.findIndex(l => l && l.some(playable));
       if (i < 0) return null;
       const s = nearest(lists[i].filter(playable), want && want.name);
-      return { url: s.url, name: fileName(s), exact: false };
+      return { url: s.url, name: fileName(s), exact: false, early };
     };
-    let left = asked.length, timer = 0;
-    if (!left) done(null);
+    let left = asked.length, timer = 0, given = false, over = false;
+    const give = (f, last) => {
+      if (over) return;
+      over = last;
+      if (!given) done(f); else if (same && later) later(f && f.exact ? f : null);
+      given = true;
+    };
+    if (!left) give(null, true);
     asked.forEach((a, i) => a.then(list => {
       lists[i] = list;
       left--;
       const found = same && list.find(s => sameFile(fileName(s), want.name));
-      if (found) return done({ url: found.url, name: fileName(found), exact: true });
+      if (found) return give({ url: found.url, name: fileName(found), exact: true }, true);
       const first = Array.from(lists, l => !l || l.some(playable)).indexOf(true);
-      if (!left || (!same && first >= 0 && lists[first])) return done(instead());
-      if (!timer && list.some(playable)) timer = setTimeout(() => done(instead()), 3e3);
+      if (!left || (!same && first >= 0 && lists[first])) return give(instead(false), true);
+      if (!timer && list.some(playable)) timer = setTimeout(() => { if (!given) give(instead(same), !same); }, 3e3);
     }));
   });
 }
@@ -752,13 +758,21 @@ function link(it) {
   if (current(it, had)) return had;
   const want = lastFile(it), same = !!want && want.video === it.video, from = Date.now();
   const l = { t: from, asked: from, want: wanted(it), file: same && want.url ? { url: want.url, name: want.name, exact: true } : undefined };
-  l.done = freshLink(store.get('key'), it, source, want).catch(() => null).then(f => {
-    if (!l.file || (f && f.exact && !l.picked)) l.file = f;
-    l.gone = same && !!l.file && !l.file.exact;
-    note(`file for ${it.name} ${code(it)}: ${!l.file ? 'none' : l.file.exact ? 'the last one' : want ? 'the nearest' : 'the first'}, ${Date.now() - from} ms`);
-    if (!l.file) l.t = 0;
+  const showIt = () => {
     const now = items.find(i => i.id === chosen);
     if (now && now.video === it.video && links.get(it.video) === l) label(now, l);
+  };
+  l.done = freshLink(store.get('key'), it, source, want, f => {
+    if (l.file && l.file.exact) return;
+    if (f) l.file = f; else l.gone = true;
+    note(`file for ${it.name} ${code(it)}: ${f ? 'the last one after all' : 'the last one is gone'}, ${Date.now() - from} ms`);
+    showIt();
+  }).catch(() => null).then(f => {
+    if (!l.file || (f && f.exact && !l.picked)) l.file = f;
+    l.gone = same && !!l.file && !l.file.exact && !l.file.early;
+    note(`file for ${it.name} ${code(it)}: ${!l.file ? 'none' : l.file.exact ? 'the last one' : want ? 'the nearest' : 'the first'}, ${Date.now() - from} ms`);
+    if (!l.file) l.t = 0;
+    showIt();
     return l.file;
   });
   links.set(it.video, l);
@@ -1083,6 +1097,60 @@ function signOut() {
 }
 
 $('out').onclick = signOut;
+
+const behind = a => !!window.helper && a.transportUrl.startsWith(window.helper.url + '/');
+async function collection(put) {
+  const key = store.get('key');
+  const got = await json(API + (put ? 'addonCollectionSet' : 'addonCollectionGet'), put ? { type: 'AddonCollectionSet', authKey: key, addons: put } : { type: 'AddonCollectionGet', authKey: key, update: false });
+  if (got.error || !got.result) throw new Error('add-ons');
+  return got.result.addons;
+}
+async function helped(on) {
+  const list = await collection(), ways = store.get('ways') || {};
+  if (!list || !list.length) throw new Error('no add-ons');
+  native.postMessage({ do: 'keepAddons', addons: JSON.stringify(list) });
+  const stream = a => /^https:/.test(a.transportUrl) && !behind(a) && ((a.manifest || {}).resources || []).some(r => (r.name || r) === 'stream');
+  const turn = list.filter(on ? stream : behind), to = new Map();
+  if (on && turn.length) {
+    const { urls } = await fetch(window.helper.url + '/wrap', { method: 'POST', headers: { 'X-Pass': window.helper.pass }, signal: AbortSignal.timeout(15e3),
+      body: JSON.stringify({ key: store.get('key'), urls: turn.map(a => a.transportUrl) }) }).then(r => { if (!r.ok) throw new Error('helper ' + r.status); return r.json(); });
+    await Promise.all(turn.map(async (a, i) => {
+      const m = await json(urls[i]);
+      if (m.id !== a.manifest.id) throw new Error('not the same add-on');
+      to.set(a, urls[i]);
+      ways[urls[i]] = a.transportUrl;
+    }));
+    store.set('ways', ways);
+  } else for (const a of turn) {
+    if (!ways[a.transportUrl]) throw new Error('way back unknown');
+    to.set(a, ways[a.transportUrl]);
+  }
+  const next = list.map(a => to.has(a) ? { ...a, transportUrl: to.get(a) } : a);
+  if (to.size) await collection(next);
+  const now = await collection();
+  addons = null;
+  links.clear();
+  const right = now.length === list.length && now.every((a, i) => a.transportUrl === next[i].transportUrl);
+  note(`helper ${on ? 'on' : 'off'}: ${to.size} of ${list.length} add-ons, ${right ? 'confirmed' : 'NOT as sent'}`);
+  if (!right) throw new Error('not as sent');
+  return now;
+}
+async function showHelper() {
+  if (!native || !window.helper || !store.get('key')) return;
+  const list = await collection().catch(() => null);
+  if (!list) return;
+  const on = list.some(behind);
+  $('plays').hidden = false;
+  $('plays').textContent = 'Stremio plays reported: ' + (on ? 'on' : 'off');
+  $('plays').onclick = async () => {
+    $('plays').disabled = true;
+    $('status').textContent = on ? 'Turning off' : 'Turning on';
+    try { await helped(!on); $('status').textContent = ''; } catch (e) { note('helper: ' + e.message); $('status').textContent = 'That did not work. Nothing is lost, try again.'; }
+    $('plays').disabled = false;
+    showHelper();
+  };
+}
+showHelper();
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { busyAt = Date.now(); chosen = null; refresh(false).then(newer); } });
 window.addEventListener('focus', () => { busyAt = Date.now(); if (Date.now() - checkedAt > 1000) refresh(false); });
 setTimeout(pulse, 1e3);
