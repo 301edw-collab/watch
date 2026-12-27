@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="5d5ab22ace90">
+<html lang="en" data-v="e50243977786">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -32,7 +32,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 #home { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: flex-end;
   padding-bottom: max(18px, env(safe-area-inset-bottom)); }
 #info { padding: 0 var(--side); display: flex; flex-direction: column; gap: 6px; }
-#name { font-size: clamp(28px, 7.5vw, 44px); line-height: 1.05; font-weight: 600; letter-spacing: -.02em; text-wrap: balance;
+#name { font-size: clamp(28px, 7.5vw, 44px); line-height: 1.05; padding-bottom: .1em; margin-bottom: -.1em; font-weight: 600; letter-spacing: -.02em; text-wrap: balance;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 #episode { font-size: 19px; line-height: 1.3; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #left { font-size: 15px; color: var(--dim); }
@@ -110,6 +110,15 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 }
 @media (display-mode: standalone) and (min-width: 700px) { #art { height: 64vh; } }
 @media (display-mode: standalone) and (min-width: 700px) and (orientation: landscape) { #art { height: 66vh; } }
+.tv { --side: 56px !important; }
+.tv #home { padding-bottom: 28px; }
+.tv #signin .main { display: none; }
+.tv :focus { outline: 3px solid var(--amber); outline-offset: 4px; border-radius: 8px; }
+.tv #do :focus { border-radius: 22px; }
+.tv .card:focus { outline: none; }
+.tv .card:focus .poster { outline: 3px solid var(--amber); outline-offset: 3px; }
+.tv #apps { padding: 8px; }
+#qr { width: 180px; height: 180px; padding: 10px; border-radius: 12px; background: #fff; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; scroll-behavior: auto !important; } }
 </style>
 </head>
@@ -144,6 +153,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 <main id="signin" hidden>
   <h1>Pick up where you left off</h1>
   <p id="hint">Sign in once with your Stremio account to see which episode you are on.</p>
+  <img id="qr" alt="Code to scan with your phone" hidden>
   <a class="main" id="link" target="_blank" rel="noopener" aria-disabled="true">Sign in with Stremio</a>
 </main>
 <script>
@@ -264,7 +274,7 @@ function shelf(was, plays, now) {
   let news = false;
   for (const { id, lastFile: f } of plays) {
     if (!f || !f.name || (all[id] && (all[id].t >= f.t || (all[id].video === f.video && sameFile(all[id].name, f.name))))) continue;
-    all[id] = { video: f.video, name: f.name, t: f.t };
+    all[id] = { video: f.video, name: f.name, t: f.t, hash: f.hash || undefined };
     news = true;
   }
   if (!news) return null;
@@ -375,40 +385,60 @@ function nearest(streams, name) {
   return best;
 }
 
-async function offers(key, it, json) {
-  const got = await json(API + 'addonCollectionGet', { type: 'AddonCollectionGet', authKey: key, update: true });
-  const addons = ((got.result && got.result.addons) || []).filter(a => gives(a, it.type, it.video || it.id));
-  return addons.map(a => Promise.race([
-    json(`${base(a)}/stream/${it.type}/${encodeURIComponent(it.video || it.id)}.json`),
-    new Promise((_, no) => setTimeout(no, 20e3)),
-  ]).then(r => (r.streams || []).filter(s => /^https:/.test(s.url || '')), () => []));
+// The torrent a link comes from, when it says so: never a part of the add-on's own address, which every link shares.
+function hashOf(s, own) {
+  const all = [s.infoHash, ...((s.url || '').match(/(?<![0-9a-z])[0-9a-f]{40}(?![0-9a-z])/gi) || [])].filter(Boolean).map(h => h.toLowerCase());
+  return all.find(h => !own.toLowerCase().includes(h)) || '';
 }
 
-async function freshLink(key, it, json, want, later) {
+// One list for each add-on, or null from one that did not answer, asked twice.
+async function offers(key, it, json) {
+  const got = await json(API + 'addonCollectionGet', { type: 'AddonCollectionGet', authKey: key, update: true });
+  if (!got.result) throw new Error('add-ons');
+  const addons = (got.result.addons || []).filter(a => gives(a, it.type, it.video || it.id));
+  return addons.map(a => {
+    const ask = () => json(`${base(a)}/stream/${it.type}/${encodeURIComponent(it.video || it.id)}.json`);
+    return Promise.race([
+      ask().catch(() => wait(1500).then(ask)),
+      new Promise((_, no) => setTimeout(no, 20e3)),
+    ]).then(r => (r.streams || []).filter(s => /^https:/.test(s.url || '')).map(s => ({ ...s, hash: hashOf(s, a.transportUrl) })), () => null);
+  });
+}
+
+// The file itself in a list, and whether that is beyond doubt: the name fits, no other torrent is named, and it is ready to play.
+function itself(list, want) {
+  const named = list.filter(s => sameFile(fileName(s), want.name)), hashed = want.hash ? list.filter(s => s.hash === want.hash) : [];
+  const both = named.filter(s => hashed.includes(s));
+  const pool = both.length ? both : named.length ? named : new Set(hashed.map(s => bare(fileName(s)))).size === 1 ? hashed : [];
+  const s = pool.find(playable) || pool[0];
+  return s && { s, sure: playable(s) && (both.length > 0 || !named.length || !want.hash || !s.hash) };
+}
+
+// A file played before is that file or none. Only for an episode not played yet is one chosen, the nearest to the last.
+async function freshLink(key, it, json, want) {
   const same = !!want && want.video === (it.video || it.id), asked = await offers(key, it, json), lists = [];
+  const file = (s, exact) => ({ url: s.url, name: fileName(s), hash: s.hash, exact, waits: !playable(s) });
   return new Promise(done => {
-    const instead = early => {
-      const i = lists.findIndex(l => l && l.some(playable));
-      if (i < 0) return null;
-      const s = nearest(lists[i].filter(playable), want && want.name);
-      return { url: s.url, name: fileName(s), exact: false, early };
+    let left = asked.length, timer = 0, missed = false, maybe = null;
+    const instead = () => {
+      const l = lists.find(l => l && l.some(playable));
+      return l ? file(nearest(l.filter(playable), want && want.name), false) : null;
     };
-    let left = asked.length, timer = 0, given = false, over = false;
-    const give = (f, last) => {
-      if (over) return;
-      over = last;
-      if (!given) done(f); else if (same && later) later(f && f.exact ? f : null);
-      given = true;
-    };
-    if (!left) give(null, true);
+    const end = f => done({ file: f, missed });
+    if (!left) end(null);
     asked.forEach((a, i) => a.then(list => {
-      lists[i] = list;
+      if (!list) missed = true;
+      lists[i] = list || [];
       left--;
-      const found = same && list.find(s => sameFile(fileName(s), want.name));
-      if (found) return give({ url: found.url, name: fileName(found), exact: true }, true);
+      if (same) {
+        const found = itself(lists[i], want);
+        if (found && (!maybe || (maybe.waits && playable(found.s)))) maybe = file(found.s, true);
+        if (found && found.sure) end(file(found.s, true)); else if (!left) end(maybe);
+        return;
+      }
       const first = Array.from(lists, l => !l || l.some(playable)).indexOf(true);
-      if (!left || (!same && first >= 0 && lists[first])) return give(instead(false), true);
-      if (!timer && list.some(playable)) timer = setTimeout(() => { if (!given) give(instead(same), !same); }, 3e3);
+      if (!left || (first >= 0 && lists[first])) return end(instead());
+      if (!timer && lists[i].some(playable)) timer = setTimeout(() => end(instead()), 3e3);
     }));
   });
 }
@@ -589,6 +619,7 @@ async function look(key, all) {
     if (ids.length <= 40) {
       if (ids.length) {
         const got = await ask('datastoreGet', { ids, all: false });
+        if (store.get('key') !== key) return false;
         learn(got);
         for (const r of got.slice(0, 4)) if (isTitle(r)) note('entry ' + facts(r));
         note(`news: ${ids.length}, ${((Date.now() - Math.max(...ids.map(id => now.get(id)))) / 1000).toFixed(1)} s after it was written`);
@@ -599,6 +630,7 @@ async function look(key, all) {
     }
   }
   const got = await ask('datastoreGet', { ids: [], all: true });
+  if (store.get('key') !== key) return false;
   raws = new Map(got.map(r => [r._id, r]));
   marks = new Map();
   allAt = Date.now();
@@ -765,25 +797,34 @@ function choose(id, glide) {
   $('name').textContent = it.name;
   $('episode').textContent = [code(it), it.title].filter(Boolean).join(' · ');
   $('episode').hidden = !$('episode').textContent;
+  $('episode').tabIndex = it.type === 'movie' ? -1 : 0;
   $('left').textContent = [it.next ? 'Up next' : it.length ? minutes(it.length - it.at) + ' left' : 'Started',
     !it.next && it.at > 6e4 && player() !== 'IINA' ? 'at ' + clock(it.at) : '', 'watched ' + ago(it.when)].filter(Boolean).join(' · ');
   $('onward').hidden = it.type === 'movie';
   ready(it);
   paint(it.art || it.poster, it.poster);
+  nearby(id);
 }
 
 
 const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.hub;
-const phone = !native && navigator.maxTouchPoints > 1;
+const android = !native && (/Android/.test(navigator.userAgent) || /^Linux (arm|aarch)/.test(navigator.platform));
+const tv = android && !navigator.maxTouchPoints;
+const phone = android || (!native && navigator.maxTouchPoints > 1);
 const mac = !native && !phone && /^Mac/.test(navigator.platform);
-const APPS = mac ? { IINA: (u, at) => 'iina://open?url=' + u + (at > 3e4 ? '&mpv_start=' + Math.floor(at / 1000) : '') } : {
+// How a page hands a video to an Android player: the address, then the app, its title and where to start, in milliseconds.
+const intent = (app, long) => (u, at, name) => 'intent://' + decodeURIComponent(u).replace(/^https:\/\//, '').replace(/#.*$/, '') + '#Intent;scheme=https;action=android.intent.action.VIEW;type=video/*;'
+  + (app ? `package=${app};` : '') + `S.title=${encodeURIComponent(name || '')};` + (at > 3e4 ? `${long ? 'l' : 'i'}.position=${Math.floor(at)};` : '') + 'end';
+const APPS = android ? { VLC: intent('org.videolan.vlc', true), 'Just Player': intent('com.brouken.player'), 'MX Player': intent('com.mxtech.videoplayer.ad'), 'another app': intent('') } : mac ? { IINA: (u, at) => 'iina://open?url=' + u + (at > 3e4 ? '&mpv_start=' + Math.floor(at / 1000) : '') } : {
   VLC: u => 'vlc-x-callback://x-callback-url/stream?url=' + u,
   Infuse: u => 'infuse://x-callback-url/play?url=' + u,
   Outplayer: u => 'outplayer://x-callback-url/play?url=' + u,
   VidHub: u => 'open-vidhub://x-callback-url/open?url=' + u,
 };
+const titled = it => [it.name, code(it)].filter(Boolean).join(' ');
 const player = () => native || mac ? 'IINA' : !phone ? 'Stremio' : APPS[store.get('app')] ? store.get('app') : 'VLC';
 const links = new Map();
+document.documentElement.classList.toggle('tv', tv);
 
 const clock = ms => { const t = Math.floor(ms / 1000), h = Math.floor(t / 3600), two = n => String(n).padStart(2, '0');
   return (h ? h + ':' + two(Math.floor(t / 60) % 60) : Math.floor(t / 60)) + ':' + two(t % 60); };
@@ -798,7 +839,7 @@ function source(url, body) {
   if (!url.endsWith('addonCollectionGet')) return json(url);
   if (!addons || addons.key !== body.authKey || Date.now() - addons.t > 10 * 6e4) {
     const mine = addons = { key: body.authKey, t: Date.now(), got: json(url, body) };
-    mine.got.catch(() => { if (addons === mine) addons = null; });
+    mine.got.then(r => { if (!r.result && addons === mine) addons = null; }, () => { if (addons === mine) addons = null; });
   }
   return addons.got;
 }
@@ -816,16 +857,18 @@ async function ahead() {
 }
 
 function remember(id, file) {
-  const all = Object.entries(store.get('files') || {}).filter(([k]) => k !== id).sort((a, b) => b[1].t - a[1].t).slice(0, 99);
-  store.set('files', { [id]: file, ...Object.fromEntries(all) });
+  const put = (k, key, most) => store.set(k, { [key]: file, ...Object.fromEntries(Object.entries(store.get(k) || {}).filter(([x]) => x !== key).sort((a, b) => b[1].t - a[1].t).slice(0, most)) });
+  put('files', id, 99);
+  if (file.video) put('played', file.video, 299);
 }
 
+// The file last played of this very episode, on any device, else the last one of the title.
 function lastFile(it) {
-  const here = (store.get('files') || {})[it.id], there = it.lastFile;
-  if (!here || !there) return here || there || null;
-  if (here.video === there.video && sameFile(here.name, there.name)) return here;
-  const [a, b] = here.t >= there.t ? [here, there] : [there, here];
-  return a.video !== it.video && b.video === it.video ? b : a;
+  const all = [(store.get('files') || {})[it.id], it.lastFile, it.video && (store.get('played') || {})[it.video]].filter(Boolean).sort((a, b) => b.t - a.t);
+  const f = all.find(x => x.video === it.video) || all[0];
+  if (!f) return null;
+  const twin = all.find(x => x.url && x.video === f.video && sameFile(x.name, f.name));
+  return twin && twin !== f ? { ...f, url: twin.url, hash: f.hash || twin.hash } : f;
 }
 
 const wanted = it => { const w = lastFile(it); return w ? w.video + ' ' + w.name : ''; };
@@ -835,22 +878,16 @@ function link(it) {
   const had = links.get(it.video);
   if (current(it, had)) return had;
   const want = lastFile(it), same = !!want && want.video === it.video, from = Date.now();
-  const l = { t: from, asked: from, want: wanted(it), file: same && want.url ? { url: want.url, name: want.name, exact: true } : undefined };
-  const showIt = () => {
+  const l = { t: from, asked: from, want: wanted(it), file: same && want.url ? { url: want.url, name: want.name, hash: want.hash, exact: true } : undefined };
+  l.done = freshLink(store.get('key'), it, source, want).catch(() => ({ file: null, missed: true })).then(({ file, missed }) => {
+    l.settled = true;
+    l.missed = missed;
+    if (file || !l.file) l.file = file;
+    l.lost = same && !l.file;
+    note(`file for ${it.name} ${code(it)}: ${!file ? 'none' : file.exact ? 'the last one' : want ? 'the nearest' : 'the first'}${missed ? ', an add-on did not answer' : ''}, ${Date.now() - from} ms`);
+    if (!file) l.t = 0;
     const now = items.find(i => i.id === chosen);
     if (now && now.video === it.video && links.get(it.video) === l) label(now, l);
-  };
-  l.done = freshLink(store.get('key'), it, source, want, f => {
-    if (l.file && l.file.exact) return;
-    if (f) l.file = f; else l.gone = true;
-    note(`file for ${it.name} ${code(it)}: ${f ? 'the last one after all' : 'the last one is gone'}, ${Date.now() - from} ms`);
-    showIt();
-  }).catch(() => null).then(f => {
-    if (!l.file || (f && f.exact && !l.picked)) l.file = f;
-    l.gone = same && !!l.file && !l.file.exact && !l.file.early;
-    note(`file for ${it.name} ${code(it)}: ${!l.file ? 'none' : l.file.exact ? 'the last one' : want ? 'the nearest' : 'the first'}, ${Date.now() - from} ms`);
-    if (!l.file) l.t = 0;
-    showIt();
     return l.file;
   });
   links.set(it.video, l);
@@ -858,9 +895,11 @@ function link(it) {
 }
 
 function label(it, l) {
-  $('go').textContent = !l ? 'Open in Stremio' : l.file === undefined ? 'Finding video' : l.file ? 'Play' : 'Open in Stremio';
+  const w = lastFile(it), name = w && w.video === it.video ? w.name : '';
+  $('go').textContent = !l ? 'Open in Stremio' : l.file === undefined ? 'Finding video' : l.file ? 'Play' : l.lost ? 'Choose a file' : 'Open in Stremio';
   $('file').hidden = !l;
-  $('file').textContent = !l || !l.file ? '' : (l.gone ? 'Last file is gone. Closest: ' : '') + (l.file.name || 'Choose a file');
+  $('file').textContent = !l ? '' : l.file ? (l.file.waits ? 'Has to download again first: ' : '') + (l.file.name || 'Choose a file')
+    : l.lost ? (l.missed ? 'An add-on did not answer. Your file: ' : 'Not offered right now: ') + (name || 'your last file') : name;
 }
 
 let soon = 0;
@@ -874,34 +913,44 @@ function ready(it) {
   soon = setTimeout(() => link(it), 400);
 }
 
+let starting = 0;
 async function play() {
   const it = items.find(i => i.id === chosen);
   if (!it) return;
-  let file = null;
+  const mine = ++starting;
+  let file = null, l = null;
   if (player() !== 'Stremio') {
-    const l = link(it);
-    file = l.file === undefined ? await l.done : l.file;
+    l = link(it);
+    file = l.file;
+    if (!l.settled) {
+      // A link kept from last time can have run out: a new one to the same file is better, if it comes soon.
+      $('go').textContent = 'Finding video';
+      file = await (file ? Promise.race([l.done, wait(3e3).then(() => l.file)]) : l.done);
+      if (mine !== starting || chosen !== it.id) return;
+      label(it, l);
+    }
   }
-  if (file) start(it, file); else location.href = inStremio(it);
+  if (file) start(it, file); else if (l && l.lost) pickFile(it); else location.href = inStremio(it);
 }
 
 function start(it, file) {
+  starting++;
   if (!native) {
     hand(it, file, player());
-    location.href = APPS[player()](encodeURIComponent(file.url), it.next ? 0 : it.at);
+    location.href = APPS[player()](encodeURIComponent(file.url), it.next ? 0 : it.at, titled(it));
     return;
   }
   const last = opened(it, file);
   native.postMessage({ do: 'play', url: file.url, at: it.next ? 0 : it.at / 1000, id: it.id, type: it.type, video: it.video, name: it.name, poster: it.poster,
     season: it.season ?? null, episode: it.episode ?? null, lastFile: last });
-  tell([{ ...it, when: last.t, at: Math.max(it.at, 3e4), lastFile: last }]);
+  tell([{ ...it, when: stamp(it), at: Math.max(it.at, 3e4), lastFile: last }]);
 }
 
 function opened(it, file) {
-  const last = { video: it.video, name: file.name || '', t: Date.now() };
+  const last = { video: it.video, name: file.name || '', t: Date.now(), hash: file.hash || undefined };
   remember(it.id, { ...last, url: file.url });
   it.lastFile = last;
-  links.set(it.video, { t: last.t, want: wanted(it), file: { url: file.url, name: last.name, exact: true }, picked: true, done: Promise.resolve(file) });
+  links.set(it.video, { t: last.t, want: wanted(it), file: { url: file.url, name: last.name, hash: last.hash, exact: true }, settled: true, done: Promise.resolve(file) });
   return last;
 }
 
@@ -910,11 +959,11 @@ async function pickFile(it) {
   const mine = ++listing, seen = new Set();
   $('ask').textContent = 'Looking for files';
   $('apps').replaceChildren();
-  $('pick').hidden = false;
+  openPick();
   const last = lastFile(it);
   let lists = [];
   try { lists = await offers(store.get('key'), it, source); } catch { /* no connection */ }
-  for (const l of lists) for (const s of await l) {
+  for (const l of lists) for (const s of (await l) || []) {
     if (mine !== listing) return;
     const name = fileName(s), [head, text] = described(s, it);
     if (seen.has(s.url) || seen.size >= 100) continue;
@@ -922,9 +971,10 @@ async function pickFile(it) {
     const b = el('button', 'file');
     b.append(el('span', '', head.trim() ? head : name || 'No name'), el('small', '', text));
     b.title = name;
-    if (last && last.video === it.video && sameFile(last.name, name)) b.setAttribute('aria-current', 'true');
-    b.onclick = () => { closePick(); start(it, { url: s.url, name }); };
+    if (last && last.video === it.video && sameFile(last.name, name) && (!last.hash || !s.hash || last.hash === s.hash)) b.setAttribute('aria-current', 'true');
+    b.onclick = () => { closePick(); start(it, { url: s.url, name, hash: s.hash }); };
     $('apps').append(b);
+    if (tv && document.activeElement === $('shut')) b.focus();
     $('ask').textContent = 'Choose a file';
   }
   if (mine === listing && !seen.size) $('ask').textContent = 'No files right now. Try again in a moment.';
@@ -934,15 +984,30 @@ function pick(it, file, words) {
   listing++;
   $('ask').textContent = words;
   $('apps').replaceChildren(...[...Object.keys(APPS), 'Stremio'].map(name => {
-    const a = el('a', '', name === 'Stremio' ? 'Open its page in Stremio' : name);
-    a.href = name === 'Stremio' ? inStremio(it) : APPS[name](encodeURIComponent(file.url), it.next ? 0 : it.at);
+    const a = el('a', '', name === 'Stremio' ? 'Open its page in Stremio' : name[0].toUpperCase() + name.slice(1));
+    a.href = name === 'Stremio' ? inStremio(it) : APPS[name](encodeURIComponent(file.url), it.next ? 0 : it.at, titled(it));
     a.onclick = () => name === 'Stremio' ? closePick() : hand(it, file, name);
     return a;
   }));
-  $('pick').hidden = false;
+  openPick();
 }
 
-function closePick() { listing++; $('pick').hidden = true; }
+// On Android the Back button closes the panel, and on a TV the remote is in it at once.
+let opener = null;
+function openPick(at) {
+  if ($('pick').hidden) opener = document.activeElement;
+  $('pick').hidden = false;
+  if (android && !(history.state && history.state.pick)) history.pushState({ pick: true }, '');
+  if (tv) (at || $('apps').querySelector('[aria-current]') || $('apps').firstElementChild || $('shut')).focus();
+}
+window.addEventListener('popstate', () => { if (!$('pick').hidden) closePick(); });
+
+function closePick() {
+  listing++;
+  const was = !$('pick').hidden;
+  $('pick').hidden = true;
+  if (tv && was && opener) opener.focus();
+}
 
 let handed = null;
 function hand(it, file, name) {
@@ -968,7 +1033,7 @@ function gone() {
   closePick();
   opened(it, file);
   store.set('started', { it, from: Date.now() });
-  const p = { ...it, when: Date.now(), at: Math.max(it.at, 3e4) };
+  const p = { ...it, when: stamp(it), at: Math.max(it.at, 3e4) };
   keep([p]);
   const now = new Date().toISOString();
   const changes = raws.size ? [merged(raws.get(p.id), p, now), shelf(raws.get(SHELF), [p], now)].filter(Boolean) : [];
@@ -1001,15 +1066,15 @@ async function which(it, season) {
     const list = v.filter(e => e[1] === now).map(e => {
       const b = say(`${e[2]}  ${/^episode \d+$/i.test(e[3]) ? '' : e[3]}`.trim(), () => {
         closePick();
-        tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 3e4, length: 0, when: Date.now() }]);
+        tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 3e4, length: 0, when: stamp(it) }]);
       });
       b.dataset.id = e[0];
       return b;
     });
     $('apps').replaceChildren(...(seasons.length > 1 ? [say(`Season ${now}. Change`, () => { it = { ...it, video: '' }; which(it); })] : []), ...list);
   }
-  $('pick').hidden = false;
   const from = [...$('apps').children].find(b => last >= 0 && b.dataset.id === it.video);
+  openPick(from);
   $('apps').scrollTop = from ? from.offsetTop - $('apps').offsetTop : 0;
 }
 
@@ -1028,11 +1093,24 @@ let sending = Promise.resolve();
 const flush = () => sending = sending.catch(() => {}).then(async () => {
   const key = store.get('key'), out = store.get('out') || [];
   if (!key || !out.length) return 0;
-  const n = await record(key, out, { json, episodes, learn });
+  const n = await record(key, out, { json, episodes, learn: done => learn(done.filter(r => seenAt(raws.get(r._id)) <= seenAt(r))) });
   store.set('out', (store.get('out') || []).filter(p => !out.some(o => o.id === p.id && o.when === p.when)));
   note(`shared ${n} of ${out.length}: ` + out.map(p => p.name + ' ' + code(p)).join(', '));
   return n;
 });
+
+// What is done here comes after what is already known of the title, however quickly it follows: merged() drops a play within a second of the last.
+const seenAt = r => Date.parse(((r && r.state) || {}).lastWatched) || 0;
+const stamp = it => Math.max(Date.now(), (seenAt(raws.get(it.id)) || it.when || 0) + 1001);
+
+// The title as last changed here, which the list on screen may not show yet.
+async function latest(id) {
+  const it = items.find(i => i.id === id), r = raws.get(id);
+  if (!it || !r || seenAt(r) <= it.when) return it;
+  const now = { ...it, title: '', ...read(r) };
+  await complete(now);
+  return now;
+}
 
 async function tell(plays) {
   keep(plays);
@@ -1053,9 +1131,9 @@ async function tell(plays) {
 
 $('go').onclick = play;
 $('onward').onclick = async () => {
-  const it = items.find(i => i.id === chosen), about = it && await episodes(it), e = about && after(about.v, it);
+  const it = await latest(chosen), about = it && await episodes(it), e = about && after(about.v, it);
   if (!e) { $('status').textContent = 'That is the latest episode.'; return; }
-  await tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 2, length: 0, when: Date.now() }]);
+  await tell([{ ...it, video: e[0], season: e[1], episode: e[2], at: 2, length: 0, when: stamp(it) }]);
 };
 $('with').onclick = async () => {
   const it = items.find(i => i.id === chosen), l = it && link(it), file = l && (l.file || await l.done);
@@ -1070,7 +1148,7 @@ $('clear').onclick = () => {
   b.onclick = () => { closePick(); clearAll(); };
   one.onclick = () => { closePick(); clearOne(it.id); };
   $('apps').replaceChildren(...(it ? [one] : []), b);
-  $('pick').hidden = false;
+  openPick($('shut'));
 };
 async function save(changes) {
   const got = await json(API + 'datastorePut', { authKey: store.get('key'), collection: 'libraryItem', changes });
@@ -1088,6 +1166,7 @@ async function clearAll() {
     store.set('cleared', was);
     for (const k of ['out', 'started']) store.set(k, null);
     store.set('files', {});
+    store.set('played', null);
     store.set('iina', Date.now());
     links.clear();
     chosen = null;
@@ -1145,7 +1224,7 @@ window.fromIINA = async plays => {
       if (!p.id && !names.has(p.file)) names.set(p.file, await identify(p.file, json));
       const { url, file, ...told } = p, it = p.id ? told : names.get(file);
       if (!it) continue;
-      const last = { video: it.video, name: (p.lastFile && p.lastFile.name) || file, t: p.when };
+      const last = { video: it.video, name: (p.lastFile && p.lastFile.name) || file, t: p.when, hash: (p.lastFile && p.lastFile.hash) || undefined };
       const here = p.started && items.find(i => i.id === it.id && i.video === it.video && !i.next);
       known.push({ ...it, at: here ? Math.max(here.at, p.at, 3e4) : Math.max(p.at, 3e4), length: p.length, when: p.when, lastFile: last });
       const had = (store.get('files') || {})[it.id];
@@ -1166,21 +1245,46 @@ async function before(plays, upTo) {
   if (now) ready(now);
 }
 
+const small = url => url.replace('images.metahub.space/background/medium/', 'images.metahub.space/background/small/');
+
+// The small picture is there at once, and the whole one takes its place when it has come.
 function paint(url, instead) {
   if (url === artNow) return;
   artNow = url;
   const [a, b] = $('art').children, now = layer ? b : a, then = layer ? a : b;
   if (!/^https:/.test(url)) { now.className = ''; return; }
-  const img = new Image();
-  img.onload = () => {
+  let shown = false;
+  const put = u => {
     if (artNow !== url) return;
-    then.style.backgroundImage = `url("${encodeURI(decodeURI(url))}")`;
+    then.style.backgroundImage = `url("${encodeURI(decodeURI(u))}")`;
+    if (shown) return;
+    shown = true;
     then.className = 'on';
     now.className = '';
     layer = layer ? 0 : 1;
   };
-  img.onerror = () => { if (artNow === url) paint(instead && instead !== url ? instead : ''); };
+  const img = new Image(), first = new Image();
+  img.onload = () => { first.onload = null; put(url); };
+  img.onerror = () => { if (artNow === url && !shown) { first.onload = null; paint(instead && instead !== url ? instead : ''); } };
+  if (small(url) !== url) { first.onload = () => put(small(url)); first.src = small(url); }
   img.src = url;
+}
+
+// The small pictures beside the chosen one, kept for the next step.
+const beside = new Map();
+let besideSoon = 0;
+function nearby(id) {
+  clearTimeout(besideSoon);
+  besideSoon = setTimeout(() => {
+    const i = items.findIndex(x => x.id === id);
+    for (const it of [1, -1, 2, -2].map(d => items[i + d])) {
+      const u = it && it.art ? small(it.art) : '';
+      if (!/^https:/.test(u) || u === it.art || beside.has(u)) continue;
+      const img = new Image();
+      img.src = u;
+      beside.set(u, img);
+    }
+  }, 200);
 }
 
 
@@ -1202,6 +1306,12 @@ async function signIn() {
   link.removeAttribute('aria-disabled');
   let until = Date.now() + 5 * 6e4;
   $('hint').textContent = 'Sign in once with your Stremio account to see which episode you are on.';
+  if (tv) {
+    until = Date.now() + 15 * 6e4;
+    $('hint').textContent = `On your phone, scan this or go to ${ask.link.replace(/^https:\/\//, '')}, and sign in with your Stremio account.`;
+    $('qr').hidden = !/^https:/.test(ask.qrcode || '');
+    $('qr').src = $('qr').hidden ? '' : ask.qrcode;
+  }
   link.onclick = () => { until = Date.now() + 15 * 6e4; $('hint').textContent = `Approve code ${ask.code} on the Stremio page, then come back here.`; };
   while (asking === mine) {
     await wait(2000);
@@ -1223,6 +1333,15 @@ const wait = ms => new Promise(r => setTimeout(r, ms));
 
 function signOut() {
   try { localStorage.clear(); } catch { /* nothing kept */ }
+  clearTimeout(soon);
+  clearTimeout(handed && handed.timer);
+  handed = addons = null;
+  links.clear();
+  raws = new Map();
+  marks = new Map();
+  allAt = 0;
+  round++;
+  closePick();
   items = [];
   chosen = null;
   $('row').replaceChildren();
@@ -1289,7 +1408,44 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) { bu
 window.addEventListener('focus', () => { busyAt = Date.now(); if (Date.now() - checkedAt > 1000) refresh(false); });
 setTimeout(pulse, 1e3);
 $('again').onclick = $('again2').onclick = reload;
+// A TV remote: up and down between the lines of the page, left and right along one, OK to press. The titles are where it starts.
+function steer(e) {
+  const by = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -1, ArrowRight: 1 }[e.key], down = /^Arrow(Up|Down)$/.test(e.key), at = document.activeElement;
+  const seen = list => list.filter(x => x && x.offsetWidth && !x.disabled);
+  const stop = () => { e.preventDefault(); return true; };
+  if (e.key === 'Enter') {
+    if (e.repeat) return stop();
+    if (at === $('episode')) { at.click(); return stop(); }
+    if (at.classList.contains('card') && $('pick').hidden) { play(); return stop(); }
+    return false;
+  }
+  if (!by) return false;
+  if (!$('pick').hidden) {
+    const list = seen([...$('apps').children, $('shut')]), i = list.indexOf(at);
+    if (down) (list[i + by] || (i < 0 ? list[0] : at)).focus();
+    return stop();
+  }
+  const only = [$('link'), $('again2'), $('undo')].filter(x => x.offsetWidth);
+  if (only.length) { (only[only.indexOf(at) + by] || only[0]).focus(); return stop(); }
+  const card = document.querySelector('.card[aria-selected=true]');
+  const lines = [[$('episode').tabIndex < 0 ? null : $('episode')], [$('file')], [$('go'), $('onward'), $('again')], [card], [$('with'), $('clear'), $('out')]].map(seen).filter(l => l.length);
+  const found = lines.findIndex(l => l.includes(at)), titles = lines.findIndex(l => l[0] === card), line = found < 0 ? titles : found;
+  if (line < 0) return false;
+  if (down) { if (lines[line + by]) lines[line + by][0].focus(); return stop(); }
+  if (line === titles) {
+    const next = items[items.findIndex(x => x.id === chosen) + by];
+    if (next) { choose(next.id, true); document.querySelector('.card[aria-selected=true]').focus({ preventScroll: true }); }
+  } else { const n = lines[line][lines[line].indexOf(at) + by]; if (n) n.focus(); }
+  return stop();
+}
+
 document.addEventListener('keydown', e => {
+  if (e.key === 'Escape' && !$('pick').hidden) {
+    e.preventDefault();
+    if (handed && handed.late) handed = null;
+    return closePick();
+  }
+  if (tv && steer(e)) return;
   const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
   if (step && items.length) {
     e.preventDefault();
