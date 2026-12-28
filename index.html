@@ -884,8 +884,9 @@ function choose(id, glide) {
   $('episode').textContent = [code(it), it.title].filter(Boolean).join(' · ');
   $('episode').hidden = !$('episode').textContent;
   $('episode').tabIndex = it.type === 'movie' ? -1 : 0;
-  $('left').textContent = [it.next ? 'Up next' : it.length ? minutes(it.length - it.at) + ' left' : 'Started',
-    !it.next && it.at > 6e4 && player() !== 'IINA' ? 'at ' + clock(it.at) : '', 'watched ' + ago(it.when)].filter(Boolean).join(' · ');
+  // Half a minute is what a play is saved with before a player has told where it is, so it is not shown as a time.
+  $('left').textContent = [!it.next && it.at > 3e4 ? 'at ' + clock(it.at) + (it.length ? ' of ' + clock(it.length) : '') : '',
+    it.next ? 'Up next' : it.length ? minutes(it.length - it.at) + ' left' : it.at > 3e4 ? '' : 'Started', 'watched ' + ago(it.when)].filter(Boolean).join(' · ');
   $('onward').hidden = it.type === 'movie';
   ready(it);
   paint(it.art || it.poster, it.poster);
