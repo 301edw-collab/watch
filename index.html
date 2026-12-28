@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="1d5979ccaf34">
+<html lang="en" data-v="e0b64c75f66a">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -635,7 +635,7 @@ async function complete(it) {
   if (part(it) >= DONE && about) {
     const e = after(v, it);
     if (!e) return false;
-    Object.assign(it, { video: e[0], season: e[1], episode: e[2], at: 0, next: true });
+    Object.assign(it, { video: e[0], season: e[1], episode: e[2], at: 0, length: 0, next: true });
   }
   let i = v.findIndex(e => e[0] === it.video);
   if (i < 0 && it.episode != null) i = v.findIndex(e => e[2] === it.episode && (it.season == null || e[1] === it.season));
@@ -1150,8 +1150,8 @@ function gone() {
   foot();
   closePick();
   opened(it, file);
-  store.set('started', { it, from: Date.now() });
   const p = { ...it, when: stamp(it), at: Math.max(it.at, 3e4) };
+  store.set('started', { it, from: Date.now(), when: p.when });
   keep([p]);
   const now = new Date().toISOString();
   const changes = raws.size ? [merged(raws.get(p.id), p, now), shelf(raws.get(SHELF), [p], now)].filter(Boolean) : [];
@@ -1162,23 +1162,29 @@ function gone() {
   setTimeout(refresh, 3000, false);
 }
 
-function back() {
-  const s = store.get('started');
-  if (!phone || !s || !store.get('key')) return;
+async function back() {
+  const s = store.get('started'), key = store.get('key'), now = Date.now();
+  if (!phone || !s || !key) return;
   store.set('started', null);
-  const it = s.it, away = Date.now() - s.from, left = it.length ? it.length - it.at : 0;
+  const it = s.it, away = now - s.from, left = it.length ? it.length - it.at : 0;
   if (away < 6e4) return;
   // Time away is only a guess at time watched, so it is saved when likely, and asked about in any case.
   const likely = away <= (left ? left * 2 : 36e5), over = left > 0 && likely && away >= left;
   const at = over ? it.length : likely ? it.at + away : away < 4 * 36e5 ? Math.min(it.at + away, it.runs || Infinity) : it.at;
+  let told = false;
+  const mine = where(it, at, () => { told = true; });
+  // What was watched since on another device is newer than any guess here: that stays, and the question goes.
+  while (loading) await wait(100);
+  await refresh(false);
+  if (told || store.get('key') !== key) return;
+  if (seenAt(raws.get(it.id)) > s.when) { if (listing === mine) closePick(); return; }
   // A film said to be over is marked as watched for good, so it waits for the answer.
-  if (likely) tell([{ ...it, when: Date.now(), at: over && it.type === 'movie' ? Math.max(it.at, it.length * .9) : at }]);
-  where(it, at);
+  if (likely) tell([{ ...it, when: now, at: over && it.type === 'movie' ? Math.max(it.at, it.length * .9) : at }]);
 }
 
 // Where a title was left, to put right by hand.
-function where(it, at) {
-  listing++;
+function where(it, at, answered) {
+  const mine = ++listing;
   const most = it.length || 12 * 36e5, whole = it.length || it.runs, over = !!whole && at >= whole * DONE;
   const time = el('output', 'when'), steps = el('div', 'steps'), done = el('div', 'steps');
   const put = to => {
@@ -1186,7 +1192,7 @@ function where(it, at) {
     time.replaceChildren(clock(at), el('small', '', it.length ? ' of ' + clock(it.length) : ''));
   };
   const say = (name, f, cls) => { const b = el('button', cls, name); b.onclick = f; return b; };
-  const tellAt = more => { closePick(); tell([{ ...it, when: stamp(it), ...more }]); };
+  const tellAt = more => { if (answered) answered(); closePick(); tell([{ ...it, when: stamp(it), ...more }]); };
   for (const m of [-5, -1, 1, 5]) {
     const b = say(`${m < 0 ? '−' : '+'}${Math.abs(m)} min`, () => put(at + m * 6e4));
     b.setAttribute('aria-label', `${Math.abs(m)} min ${m < 0 ? 'earlier' : 'later'}`);
@@ -1199,6 +1205,7 @@ function where(it, at) {
   $('ask').textContent = over ? `Did you finish ${titled(it)}?` : `Where did you stop in ${titled(it)}?`;
   $('apps').replaceChildren(time, steps, done);
   openPick(over ? finished : save);
+  return mine;
 }
 
 async function which(it, season) {
