@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-v="32eaad9f5bb1">
+<html lang="en" data-v="1d5979ccaf34">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -35,7 +35,8 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 #name { font-size: clamp(28px, 7.5vw, 44px); line-height: 1.05; padding-bottom: .1em; margin-bottom: -.1em; font-weight: 600; letter-spacing: -.02em; text-wrap: balance;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 #episode { font-size: 19px; line-height: 1.3; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#left { font-size: 15px; color: var(--dim); }
+#left { font-size: 15px; padding: 0; text-align: left; color: var(--dim); }
+#left:disabled { cursor: default; }
 #file { font-size: 13px; line-height: 20px; min-height: 20px; padding: 0; color: var(--dim); text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #do { display: flex; align-items: center; gap: 20px; margin-top: 10px; }
 #onward { min-height: 44px; font-size: 16px; font-weight: 500; }
@@ -72,6 +73,12 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
 #apps .file small { display: block; font-family: -apple-system, system-ui, sans-serif; margin-top: 3px; font-size: 13px; line-height: 1.5; font-weight: 400; color: var(--dim); }
 #apps .file[aria-current] span { color: var(--amber); }
 #apps { max-height: 62vh; overflow-y: auto; }
+#apps .when { display: block; font-size: 46px; line-height: 1.2; font-weight: 600; font-variant-numeric: tabular-nums; }
+#apps .when small { font-size: 17px; font-weight: 400; color: var(--dim); }
+#apps .steps { display: flex; gap: 10px; margin: 10px 0 14px; }
+#apps .steps button { flex: 1; justify-content: center; min-height: 50px; border-radius: 25px; font-size: 17px; background: rgba(255,255,255,.12); white-space: nowrap; }
+#apps .steps .yes { background: #fff; color: #0b0b0d; font-weight: 600; }
+.tv #apps .steps :focus { border-radius: 25px; }
 #shut { min-height: 48px; padding: 0; font-size: 17px; color: var(--dim); }
 
 #signin, #empty { position: fixed; inset: 0; display: flex; flex-direction: column; justify-content: center; gap: 14px;
@@ -215,7 +222,7 @@ button, a { font: inherit; color: inherit; text-decoration: none; background: no
   <section id="info" aria-live="polite">
     <h1 id="name"></h1>
     <div id="episode"></div>
-    <div id="left"></div>
+    <button id="left" title="Change the time"></button>
     <button id="file" title="Choose a file"></button>
     <div id="do"><button id="go">Play</button><button id="onward">Next episode</button><button id="again" aria-label="Reload"><svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20.5 3v4.6h-4.6"/></svg></button></div>
   </section>
@@ -598,16 +605,22 @@ function read(raw) {
 
 const part = it => it.next || !it.length ? 0 : Math.min(1, it.at / it.length);
 
+// "148 min" or "2h 28min", in milliseconds.
+function runtime(s) {
+  const [, h, m] = /^\s*(?:(\d+)\s*h[a-z]*)?\s*(?:(\d+)\s*m?)?/i.exec(s || '');
+  return ((+h || 0) * 60 + (+m || 0)) * 6e4;
+}
+
 async function episodes(it) {
   const key = 'meta:' + it.id, had = store.get(key);
-  if (had && Date.now() - had.t < 864e5) return had;
+  if (had && had.runs != null && Date.now() - had.t < 864e5) return had;
   const base = it.id.startsWith('kitsu:') ? 'https://anime-kitsu.strem.fun' : it.id.startsWith('tt') ? 'https://v3-cinemeta.strem.io' : null;
   if (!base) return null;
   try {
     const { meta } = await json(`${base}/meta/${it.type}/${encodeURIComponent(it.id)}.json`);
     const v = (meta.videos || []).map(e => [e.id, e.season, e.episode ?? e.number, e.name || e.title || '', e.released || '']);
     v.sort((a, b) => (a[1] || 1e6) - (b[1] || 1e6) || a[2] - b[2]);
-    const got = { t: Date.now(), art: meta.background || '', v };
+    const got = { t: Date.now(), art: meta.background || '', runs: runtime(meta.runtime), v };
     store.set(key, got);
     return got;
   } catch { return had; }
@@ -616,6 +629,7 @@ async function episodes(it) {
 async function complete(it) {
   const about = await episodes(it);
   it.art = (about && about.art) || (it.id.startsWith('tt') ? `https://images.metahub.space/background/medium/${it.id}/img` : '');
+  it.runs = (about && about.runs) || 0;
   if (it.type === 'movie') return part(it) < DONE;
   const v = about ? about.v : [];
   if (part(it) >= DONE && about) {
@@ -780,11 +794,17 @@ async function newer() {
   try {
     const r = await fetch('./?' + Date.now(), { cache: 'no-store', signal: AbortSignal.timeout(8000) }), kept = r.clone();
     const v = ((await r.text()).match(/data-v="(\w+)"/) || [])[1];
-    if (!v || v === document.documentElement.dataset.v || store.get('page') === v) return;
+    if (!$('pick').hidden || !v || v === document.documentElement.dataset.v || store.get('page') === v) return;
     if (window.caches && await caches.has('watching')) await (await caches.open('watching')).put('./', kept);
     store.set('page', v);
     location.reload();
   } catch { /* away from home */ }
+}
+
+// Back to the first title, chosen at once: with none chosen the buttons do nothing.
+function toFirst() {
+  chosen = null;
+  if (items.length) show();
 }
 
 async function reload() {
@@ -793,7 +813,7 @@ async function reload() {
   $('status').textContent = '';
   const from = checkedAt;
   for (let i = 0; loading && i < 100; i++) await wait(100);
-  chosen = null;
+  toFirst();
   addons = null;
   await Promise.all([refresh(), wait(500)]);
   $('again').classList.remove('busy');
@@ -819,6 +839,12 @@ function ago(t) {
 function minutes(ms) {
   const m = Math.max(1, Math.round(ms / 6e4));
   return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`;
+}
+
+// When it would be over if played now. The usual running time stands in for a length no player has told, so that is "about".
+function ends(it) {
+  const exact = it.length && !it.next, rest = (exact ? it.length : it.runs || 0) - (it.next ? 0 : it.at);
+  return rest < 6e4 ? '' : ` · ends ${exact ? '' : 'about '}${new Date(Date.now() + rest).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}`;
 }
 
 function el(tag, cls, text) {
@@ -885,8 +911,12 @@ function choose(id, glide) {
   $('episode').hidden = !$('episode').textContent;
   $('episode').tabIndex = it.type === 'movie' ? -1 : 0;
   // Half a minute is what a play is saved with before a player has told where it is, so it is not shown as a time.
-  $('left').textContent = [!it.next && it.at > 3e4 ? 'at ' + clock(it.at) + (it.length ? ' of ' + clock(it.length) : '') : '',
-    it.next ? 'Up next' : it.length ? minutes(it.length - it.at) + ' left' : it.at > 3e4 ? '' : 'Started', 'watched ' + ago(it.when)].filter(Boolean).join(' · ');
+  const told = [!it.next && it.at > 3e4 ? 'at ' + clock(it.at) + (it.length ? ' of ' + clock(it.length) : '') : '',
+    it.next ? 'Up next' : it.length ? minutes(it.length - it.at) + ' left' : it.at > 3e4 ? '' : 'Started'].filter(Boolean).join(' · ');
+  const end = el('span', '', ends(it));
+  end.setAttribute('aria-live', 'off');
+  $('left').replaceChildren(told, end, ' · watched ' + ago(it.when));
+  $('left').disabled = it.next;
   $('onward').hidden = it.type === 'movie';
   ready(it);
   paint(it.art || it.poster, it.poster);
@@ -1136,9 +1166,39 @@ function back() {
   const s = store.get('started');
   if (!phone || !s || !store.get('key')) return;
   store.set('started', null);
-  const away = Date.now() - s.from, left = s.it.length ? s.it.length - s.it.at : 0;
-  if (away < 6e4 || away > (left ? left * 2 : 36e5)) return;
-  tell([{ ...s.it, when: Date.now(), at: left && away >= left ? s.it.length : s.it.at + away }]);
+  const it = s.it, away = Date.now() - s.from, left = it.length ? it.length - it.at : 0;
+  if (away < 6e4) return;
+  // Time away is only a guess at time watched, so it is saved when likely, and asked about in any case.
+  const likely = away <= (left ? left * 2 : 36e5), over = left > 0 && likely && away >= left;
+  const at = over ? it.length : likely ? it.at + away : away < 4 * 36e5 ? Math.min(it.at + away, it.runs || Infinity) : it.at;
+  // A film said to be over is marked as watched for good, so it waits for the answer.
+  if (likely) tell([{ ...it, when: Date.now(), at: over && it.type === 'movie' ? Math.max(it.at, it.length * .9) : at }]);
+  where(it, at);
+}
+
+// Where a title was left, to put right by hand.
+function where(it, at) {
+  listing++;
+  const most = it.length || 12 * 36e5, whole = it.length || it.runs, over = !!whole && at >= whole * DONE;
+  const time = el('output', 'when'), steps = el('div', 'steps'), done = el('div', 'steps');
+  const put = to => {
+    at = Math.min(most, Math.max(3e4, to));
+    time.replaceChildren(clock(at), el('small', '', it.length ? ' of ' + clock(it.length) : ''));
+  };
+  const say = (name, f, cls) => { const b = el('button', cls, name); b.onclick = f; return b; };
+  const tellAt = more => { closePick(); tell([{ ...it, when: stamp(it), ...more }]); };
+  for (const m of [-5, -1, 1, 5]) {
+    const b = say(`${m < 0 ? '−' : '+'}${Math.abs(m)} min`, () => put(at + m * 6e4));
+    b.setAttribute('aria-label', `${Math.abs(m)} min ${m < 0 ? 'earlier' : 'later'}`);
+    steps.append(b);
+  }
+  const save = say('Save', () => tellAt({ at }), over ? '' : 'yes');
+  const finished = say('Finished', () => { const end = it.length || Math.max(at, 6e4); tellAt({ at: end, length: end }); }, over ? 'yes' : '');
+  done.append(save, finished);
+  put(at);
+  $('ask').textContent = over ? `Did you finish ${titled(it)}?` : `Where did you stop in ${titled(it)}?`;
+  $('apps').replaceChildren(time, steps, done);
+  openPick(over ? finished : save);
 }
 
 async function which(it, season) {
@@ -1286,6 +1346,7 @@ $('undo').onclick = async () => {
   } catch { /* the button is still there */ }
 };
 $('episode').onclick = () => { const it = items.find(i => i.id === chosen); if (it && it.type !== 'movie') which(it); };
+$('left').onclick = async () => { const it = await latest(chosen); if (it && !it.next) where(it, it.at); };
 $('file').onclick = () => { const it = items.find(i => i.id === chosen); if (it) pickFile(it); };
 foot();
 document.addEventListener('pointerdown', () => { if (handed && handed.late) handed = null; });
@@ -1492,9 +1553,14 @@ async function showHelper() {
   };
 }
 showHelper();
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { busyAt = Date.now(); chosen = null; refresh(false).then(newer); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { busyAt = Date.now(); toFirst(); refresh(false).then(newer); } });
 window.addEventListener('focus', () => { busyAt = Date.now(); if (Date.now() - checkedAt > 1000) refresh(false); });
 setTimeout(pulse, 1e3);
+function tick() {
+  const it = items.find(i => i.id === chosen), end = $('left').querySelector('span');
+  if (it && end && end.textContent !== ends(it)) end.textContent = ends(it);
+}
+setInterval(tick, 5e3);
 $('again').onclick = $('again2').onclick = reload;
 // A TV remote: up and down between the lines of the page, left and right along one, OK to press. The titles are where it starts.
 function steer(e) {
@@ -1509,14 +1575,16 @@ function steer(e) {
   }
   if (!by) return false;
   if (!$('pick').hidden) {
-    const list = seen([...$('apps').children, $('shut')]), i = list.indexOf(at);
-    if (down) (list[i + by] || (i < 0 ? list[0] : at)).focus();
+    const list = [...[...$('apps').children].map(x => x.matches('.steps') ? [...x.children] : [x]), [$('shut')]].map(l => seen(l).filter(x => x.tabIndex >= 0)).filter(l => l.length);
+    const i = list.findIndex(l => l.includes(at));
+    if (i < 0) list[0][0].focus();
+    else (down ? (list[i + by] || [at])[0] : list[i][list[i].indexOf(at) + by] || at).focus();
     return stop();
   }
   const only = [$('link'), $('again2'), $('undo')].filter(x => x.offsetWidth);
   if (only.length) { (only[only.indexOf(at) + by] || only[0]).focus(); return stop(); }
   const card = document.querySelector('.card[aria-selected=true]');
-  const lines = [[$('episode').tabIndex < 0 ? null : $('episode')], [$('file')], [$('go'), $('onward'), $('again')], [card], [$('with'), $('clear'), $('out')]].map(seen).filter(l => l.length);
+  const lines = [[$('episode').tabIndex < 0 ? null : $('episode')], [$('left')], [$('file')], [$('go'), $('onward'), $('again')], [card], [$('with'), $('clear'), $('out')]].map(seen).filter(l => l.length);
   const found = lines.findIndex(l => l.includes(at)), titles = lines.findIndex(l => l[0] === card), line = found < 0 ? titles : found;
   if (line < 0) return false;
   if (down) { if (lines[line + by]) lines[line + by][0].focus(); return stop(); }
@@ -1540,7 +1608,7 @@ document.addEventListener('keydown', e => {
     e.preventDefault();
     const i = items.findIndex(x => x.id === chosen) + step;
     if (items[i]) choose(items[i].id, true);
-  } else if (e.key === 'Enter' && items.length && !$('home').hidden && e.target.tagName !== 'BUTTON') {
+  } else if (e.key === 'Enter' && items.length && !$('home').hidden && $('pick').hidden && e.target.tagName !== 'BUTTON') {
     e.preventDefault();
     play();
   }
